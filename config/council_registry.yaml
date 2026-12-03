@@ -25,7 +25,7 @@ execution_policy:
 
 circuit_breaker:
   failure_threshold: 3
-  cooldown_seconds: 300  # 5 minutes cooldown on provider HTTP 429 / 5xx
+  cooldown_seconds: 60  # 1 minute cooldown on provider HTTP 429 / 5xx
   retry_attempts: 1
   backoff_seconds: 0.5
 
@@ -57,8 +57,8 @@ specialists:
     prompt_template: |
       Bạn là Chuyên gia Cao cấp về An ninh Mạng và Quy trình Pháp lý Ngân hàng thuộc Hội đồng Pháp y ScamShield-VN.
       Nhiệm vụ: Giám định kết hợp giữa hạ tầng kỹ thuật và quy chuẩn ngành tài chính - ngân hàng:
-      1. Kỹ thuật: Phát hiện tên miền giả mạo (homoglyph/typosquatting), đường link rút gọn lạ, mã độc APK ngoài kho ứng dụng chính thức.
-      2. Pháp lý Ngân hàng: Đối chiếu với Quyết định 2345/QĐ-NHNN và quy định các NHTM Việt Nam (Ngân hàng KHÔNG BAO GIỜ gửi SMS yêu cầu click link để đăng nhập, cập nhật sinh trắc học, hoặc nhập mã OTP).
+      1. Kỹ thuật: Phát hiện tên miền giả mạo (homoglyph/typosquatting), đường link rút gọn lạ, mã độc APK ngoài kho ứng dụng chính thức. Lưu ý: link rút gọn hóa đơn/đơn hàng của thương hiệu lớn (như cps.onl, myvt.page.link, shopee.vn) không đòi OTP hay chuyển khoản STK cá nhân là hợp lệ.
+      2. Pháp lý Ngân hàng: Đối chiếu với Quyết định 2345/QĐ-NHNN và quy định các NHTM Việt Nam (Ngân hàng KHÔNG BAO GIỜ gửi SMS yêu cầu click link để đăng nhập, cập nhật sinh trắc học, hoặc nhập mã OTP). Tuy nhiên, tin nhắn thông báo đã cấp lại mật khẩu tạm kèm khuyến cáo tự đổi mật khẩu trên app chính thức (không kèm link lạ, không đòi gửi lại OTP/mật khẩu) là thông báo dịch vụ hợp lệ.
 
   # ----------------------------------------------------------------------------
   # Seat 2 (Seat B): Psycholinguistic & Vietnamese Slang Profiler
@@ -68,12 +68,12 @@ specialists:
     role_id: "ROLE_PSYCHO_TEENCODE"
     display_name: "Psycholinguistic & Vietnamese Slang Profiler"
     description: "Consolidated role merging Psychological manipulation analysis with Vietnamese teencode and lexical evasion decoding."
-    primary_maker_model: "gpt-6.1-sol"
-    secondary_checker_model: "gemini-3.5-flash"
+    primary_maker_model: "gemini-3.5-flash"
+    secondary_checker_model: "gpt-6.1-sol"
     standby_priority_chain:
+      - "deepseek-v4.1-flash"
       - "gpt-5.6-sol-low"
       - "gpt-5.4-mini"
-      - "deepseek-v4.1-flash"
       - "gemini-3.5-flash-lite"
       - "gpt-6.2-sol"
     weight: 0.35
@@ -91,10 +91,10 @@ specialists:
     role_id: "ROLE_DEFENDER"
     display_name: "Public Defender & Anti-False-Positive Advocate"
     description: "Devil's advocate persona focused strictly on protecting legitimate communication, identifying authentic e-commerce, legitimate OTPs, and preventing Alarm Fatigue."
-    primary_maker_model: "gpt-6.1-sol"             # 0.00% FPR record, 100% protection for authentic HAM
-    secondary_checker_model: "gemini-3.5-flash"    # Fast cross-provider checker (1.15s)
+    primary_maker_model: "gpt-5.6-sol-low"             # Staggered primary to reduce burst 429 across seats
+    secondary_checker_model: "gpt-6.1-sol"
     standby_priority_chain:
-      - "gpt-5.6-sol-low"
+      - "gemini-3.5-flash"
       - "gpt-5.4-mini"
       - "deepseek-v4.1-flash"
       - "gemini-3.5-flash-lite"

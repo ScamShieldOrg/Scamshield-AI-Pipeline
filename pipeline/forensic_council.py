@@ -46,6 +46,7 @@ if not logger.handlers:
     handler.setFormatter(formatter)
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
+logger.propagate = False
 
 
 def filter_cited_chunk_ids(values: Any, rag_evidence: str) -> list[int]:
@@ -435,8 +436,9 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
             }
 
         elif role_key == "cyber_financial_analyst":
-            # Merged URL & Banking Protocol Inspection
-            is_scam_url = has_url and not any(valid in msg_lower for valid in ["vietcombank.com.vn", "mbbank.com.vn", "techcombank.com.vn"])
+            # Merged URL & Banking Protocol Inspection using shared trusted domain list
+            from .deterministic_features import ALL_TRUSTED_DOMAINS
+            is_scam_url = has_url and not any(valid in msg_lower for valid in ALL_TRUSTED_DOMAINS)
             is_bank_violation = has_bank and ("nhap ma" in msg_lower or "truy cap" in msg_lower or "cap nhat sinh trac" in msg_lower or "khoa" in msg_lower)
             if is_scam_url or is_bank_violation:
                 return {
@@ -552,11 +554,12 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
             res = await coro
             completed_results.append(res)
             
-            # Check for Early-Exit Fast Path
+            # Check for Early-Exit Fast Path (only when all completed agents are live SUCCESS, never DEGRADED_FALLBACK)
             if early_exit_enabled and len(completed_results) >= early_exit_threshold:
+                all_live = all(r.get("status") == "SUCCESS" for r in completed_results)
                 scam_votes = sum(1 for r in completed_results if r["vote"] == "SCAM-RISK")
                 ham_votes = sum(1 for r in completed_results if r["vote"] == "LOW-RISK")
-                if scam_votes >= early_exit_threshold or ham_votes >= early_exit_threshold:
+                if all_live and (scam_votes >= early_exit_threshold or ham_votes >= early_exit_threshold):
                     early_exit_triggered = True
                     logger.info(
                         f"Early-Exit Supermajority reached ({scam_votes} SCAM-RISK vs {ham_votes} LOW-RISK out of {len(completed_results)}). "
@@ -622,7 +625,13 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
             (abs(scam_votes - ham_votes) == 0 or (abs(scam_votes - ham_votes) <= 1 and weighted_scam_prob < scam_risk_thresh))
         )
 
-        if weighted_scam_prob >= scam_risk_thresh and not vote_contradiction:
+        degraded_count = sum(1 for r in completed_results if r.get("status") == "DEGRADED_FALLBACK")
+        is_degraded_majority = degraded_count >= 2
+
+        if is_degraded_majority:
+            final_label = "UNKNOWN"
+            risk_level = "MEDIUM"
+        elif weighted_scam_prob >= scam_risk_thresh and not vote_contradiction:
             final_label = "SCAM-RISK"
             risk_level = "CRITICAL" if weighted_scam_prob >= unanimous_thresh else "HIGH"
         elif weighted_scam_prob < low_risk_thresh and not vote_contradiction:
@@ -724,6 +733,7 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
             "specialist_votes": {r.get("role_key", f"spec_{i}"): r for i, r in enumerate(completed_results)},
             "unified_rationale": unified_rationale,
             "active_council_size": len(completed_results),
+            "degraded_fallback": is_degraded_majority,
             "council_deliberation": council_deliberation,
             "estimated_council_cost_usd": total_cost,
         }

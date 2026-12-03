@@ -40,6 +40,23 @@ OFFICIAL_BANK_DOMAINS = [
     "fpt.com.vn",
 ]
 
+TRUSTED_COMMERCE_DOMAINS = [
+    "cps.onl",
+    "myvt.page.link",
+    "viettelmoney.vn",
+    "viettelmoney.go.link",
+    "tv360.vn",
+    "gametp.vn",
+    "my.vnpt.com.vn",
+    "ads.mytv.com.vn",
+    "onlinecard.vib.com.vn",
+    "shopee.vn",
+    "tiki.vn",
+    "lazada.vn",
+]
+
+ALL_TRUSTED_DOMAINS = OFFICIAL_BANK_DOMAINS + TRUSTED_COMMERCE_DOMAINS
+
 REGISTERED_BRANDNAMES = [
     "VCB",
     "VIETCOMBANK",
@@ -109,7 +126,7 @@ def extract_deterministic_features(content: str, sender: Optional[str] = None) -
                 full_url = u if "://" in u else f"http://{u}"
                 parsed = urllib.parse.urlparse(full_url)
                 hostname = (parsed.hostname or "").lower()
-                for official in OFFICIAL_BANK_DOMAINS:
+                for official in ALL_TRUSTED_DOMAINS:
                     if hostname == official or hostname.endswith("." + official):
                         is_whitelist = True
                         domain_reputation = "LEGITIMATE"
@@ -166,3 +183,52 @@ def extract_deterministic_features(content: str, sender: Optional[str] = None) -
         },
         "visobert_token_attribution": [],
     }
+
+
+def should_escalate_tier1_guardrail(content: str, url_threat_match: bool = False) -> Optional[str]:
+    """
+    Generalized deterministic guardrail before Tier-1 Fast-Path exit.
+    Returns an escalation reason string (never auto-approves LOW_RISK) when a
+    high-confidence Tier-1 SCAM prediction matches a known false-positive structural pattern
+    without malicious URLs or urgent personal-transfer demands.
+    """
+    if not content or url_threat_match:
+        return None
+
+    feat = extract_deterministic_features(content)
+    urls = feat["url_analysis"]["detected_urls"]
+    is_wl = feat["url_analysis"]["is_in_official_whitelist"]
+    if urls and not is_wl:
+        return None
+
+    text_l = content.lower()
+
+    # 1. Android SMSRetriever API OTP format: "<#> ... 4-8 digit code ... <11-char Base64 hash>"
+    if not urls and re.search(r"^\s*<#>.*\b\d{4,8}\b.*[A-Za-z0-9+/=]{11}\s*$", content, re.DOTALL):
+        return "GUARDRAIL_ANDROID_SMS_RETRIEVER_OTP"
+
+    # 2. Public-safety / counter-scam advisory without non-whitelisted URLs or personal extortion
+    advisory_markers = (
+        "[cảnh báo]",
+        "cục an ninh mạng",
+        "người dân cần cảnh giác",
+        "không làm theo các yêu cầu qua điện thoại",
+        "chính phủ, thủ tướng",
+        "phòng, chống",
+        "phòng chống",
+        "tuyên truyền",
+        "chiến dịch",
+        "khuyến cáo:",
+    )
+    extortion_markers = (
+        "chuyển tiền vào",
+        "hoàn lại vào stk",
+        "gọi ngay",
+        "sẽ bị khởi tố",
+        "lệnh bắt",
+        "đóng băng thẻ",
+    )
+    if any(m in text_l for m in advisory_markers) and not any(e in text_l for e in extortion_markers):
+        return "GUARDRAIL_PUBLIC_ADVISORY"
+
+    return None

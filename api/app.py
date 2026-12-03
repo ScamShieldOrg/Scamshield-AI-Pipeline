@@ -388,8 +388,13 @@ def scan_message(req: ScanRequest):
                             content={"status": "error", "data": None, "error": f"Model inference failed: {str(e)}"},
                         )
 
-                    # GĐ5: Lưu kết quả Tier 2 thành công vào Cache (giữ đúng tri-state verdict)
-                    if raw_res.get("routing_path") in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK"):
+                    # GĐ5: Lưu kết quả Tier 2 thành công vào Cache (chỉ lưu kết quả xác định, không lưu UNKNOWN hoặc DEGRADED_FALLBACK)
+                    is_degraded = bool((raw_res.get("tier2_telemetry") or {}).get("degraded_fallback"))
+                    if (
+                        raw_res.get("routing_path") in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK")
+                        and raw_res.get("final_label") != "UNKNOWN"
+                        and not is_degraded
+                    ):
                         try:
                             cache_manager.store(
                                 input_type=cache_input_type,

@@ -20,6 +20,7 @@ from .model_registry import ModelRegistry
 from .local_classifier import LocalPhoBERTClassifier
 from .forensic_council import ForensicCouncil, filter_cited_chunk_ids
 from .url_signals import UrlSignals, council_evidence, extract_urls
+from .deterministic_features import should_escalate_tier1_guardrail
 from .rag import RagRetriever, normalize_tier2_input, format_rag_evidence, MODEL_NAME, MODEL_REVISION
 from .prompt_logging import log_tier2_prompt
 
@@ -176,7 +177,12 @@ class TwoTierRouter:
         # Case A: Fast-Path Direct Exit (Tier 1 is Confident >= tau)
         # -------------------------------------------------------------
         url_conflict = url_threat_match and t1_result["label"] == "HAM"
-        if t1_is_sure and not force_tier2 and not url_conflict:
+        guardrail_reason = (
+            should_escalate_tier1_guardrail(message, url_threat_match=url_threat_match)
+            if t1_is_sure and t1_result["label"] in ["SCAM", "SCAM-RISK"]
+            else None
+        )
+        if t1_is_sure and not force_tier2 and not url_conflict and not guardrail_reason:
             total_elapsed_ms = (time.perf_counter() - start_overall) * 1000
             routing_reason = (
                 f"Độ tin cậy Tầng 1 đạt {t1_confidence*100:.1f}% >= {self.tau*100:.0f}% (Ngưỡng an toàn). "
@@ -225,6 +231,7 @@ class TwoTierRouter:
         # Reason: Ambiguous case (Confidence < tau) or forced audit
         # -------------------------------------------------------------
         fallback_trigger = ("FORCED_AUDIT" if force_tier2 else "URL_THREAT_CONFLICT" if url_conflict
+                            else guardrail_reason if guardrail_reason
                             else f"LOW_CONFIDENCE ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%)")
         # Prepare one request-local context shared by retrieval and both cloud paths.
         tier2_input = normalize_tier2_input(message)
@@ -270,6 +277,7 @@ class TwoTierRouter:
                         "consensus_score": council_res["consensus_scam_prob"],
                         "early_exit": council_res["early_exit_triggered"],
                         "defender_intervened": council_res["defender_intervened"],
+                        "degraded_fallback": council_res.get("degraded_fallback", False),
                         "latency_ms": council_res["total_latency_ms"],
                         "cost_usd": council_res["estimated_council_cost_usd"],
                         "fallback_trigger": fallback_trigger,
