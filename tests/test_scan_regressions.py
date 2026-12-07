@@ -30,7 +30,8 @@ def scan_stack(monkeypatch):
     router.council.gemini_api_key = "test-key"
     provider = AsyncMock(return_value={
         "vote": "SCAM-RISK", "scam_prob": 0.9, "confidence": 0.9,
-        "risk_level": "HIGH", "analysis": "Detected scam cues",
+        "risk_level": "HIGH", "analysis": "Detected scam cues [chunk_id:7]",
+        "cited_chunk_ids": [7],
     })
     monkeypatch.setattr(router.council, "_call_gemini_api", provider)
     monkeypatch.setattr(router.url_signals.phishtank, "lookup", MagicMock(return_value={
