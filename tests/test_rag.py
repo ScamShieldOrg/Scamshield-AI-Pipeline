@@ -159,3 +159,82 @@ def test_startup_shares_single_embedder(monkeypatch):
     assert api_module.app.state.rag_ingestor is ingestor
     assert api_module.app.state.rag_embedder is fake_embedder
     assert ingestor.start_daily_refresh.call_count == 1
+
+
+def test_ungrounded_single_llm_explanation_is_rejected_and_downgraded():
+    router = TwoTierRouter.__new__(TwoTierRouter)
+    router.tau = 0.90
+    router.tier1_classifier = MagicMock()
+    router.tier1_classifier.predict.return_value = {
+        "label": "SCAM", "class_id": 1, "confidence": 0.65, "calibrated_scam_prob": 0.65,
+        "latency_ms": 1,
+    }
+    router.url_signals = MagicMock()
+    router.tier2_available = True
+    router.use_council = False
+    router.council = None
+    router.rag_retriever = MagicMock()
+    router.rag_retriever.retrieve.return_value = (
+        [{"chunk_id": 7, "title": "Nguồn", "source_url": "https://example.org", "text": "Bằng chứng thật"}],
+        {"status": "USED", "sources": [{"chunk_id": 7}]},
+    )
+    router.tier2_registry = MagicMock()
+    router.tier2_registry.generate_content.return_value = {
+        "success": True,
+        "text": '{"is_scam": true, "confidence": 0.95, "explanation": "Giải thích tự suy diễn không căn cứ", "cited_chunk_ids": [999]}',
+        "tier": "lite",
+        "model_used": "gemini-test",
+        "latency_ms": 2,
+    }
+    result = router.classify("Tin nhắn mơ hồ cần đối chiếu")
+    assert result["final_label"] == "UNKNOWN"
+    assert result["is_unknown"] is True
+    assert "Giải thích tự suy diễn" not in result["explanation"]
+    assert result["tier2_telemetry"]["grounding_status"] == "UNGROUNDED_DOWNGRADED"
+    assert result["tier2_telemetry"]["rag"]["retrieved_chunk_ids"] == [7]
+    assert result["tier2_telemetry"]["rag"]["cited_chunk_ids"] == []
+    assert result["tier2_telemetry"]["prompt_version"]
+    assert result["tier2_telemetry"]["model_version"] == "gemini-test"
+
+
+def test_council_rejects_ungrounded_specialist_rationale():
+    router = TwoTierRouter.__new__(TwoTierRouter)
+    router.tau = 0.90
+    router.tier1_classifier = MagicMock()
+    router.tier1_classifier.predict.return_value = {
+        "label": "SCAM", "class_id": 1, "confidence": 0.60, "calibrated_scam_prob": 0.60,
+        "latency_ms": 1,
+    }
+    router.url_signals = MagicMock()
+    router.tier2_available = True
+    router.use_council = True
+    router.rag_retriever = MagicMock()
+    router.rag_retriever.retrieve.return_value = (
+        [{"chunk_id": 7, "title": "Nguồn", "source_url": "https://example.org", "text": "Bằng chứng thật"}],
+        {"status": "USED", "sources": [{"chunk_id": 7}]},
+    )
+    router.council = MagicMock()
+    router.council.evaluate_sync.return_value = {
+        "final_label": "SCAM-RISK",
+        "consensus_scam_prob": 0.88,
+        "risk_level": "HIGH",
+        "unified_rationale": "Có dấu hiệu lừa đảo theo [chunk_id:7].",
+        "early_exit_triggered": False,
+        "defender_intervened": False,
+        "total_latency_ms": 10.0,
+        "estimated_council_cost_usd": 0.001,
+        "cited_chunk_ids": [7],
+        "specialist_votes": {
+            "cyber": {"vote": "SCAM-RISK", "analysis": "Khớp bằng chứng [chunk_id:7]", "cited_chunk_ids": [7]},
+            "psycho": {"vote": "SCAM-RISK", "analysis": "Suy đoán không dẫn nguồn", "cited_chunk_ids": [999]},
+        },
+    }
+    result = router.classify("Tin nhắn mơ hồ cần đối chiếu")
+    votes = result["tier2_telemetry"]["specialist_votes"]
+    assert result["final_label"] == "SCAM-RISK"
+    assert result["tier2_telemetry"]["grounding_status"] == "VERIFIED"
+    assert votes["cyber"]["grounding_status"] == "VERIFIED"
+    assert votes["psycho"]["grounding_status"] == "UNGROUNDED_REJECTED"
+    assert "Suy đoán không dẫn nguồn" not in votes["psycho"]["analysis"]
+    assert result["tier2_telemetry"]["rag"]["retrieved_chunk_ids"] == [7]
+    assert result["tier2_telemetry"]["rag"]["cited_chunk_ids"] == [7]
