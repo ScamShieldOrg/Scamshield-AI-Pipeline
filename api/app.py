@@ -187,6 +187,8 @@ def startup_event():
             use_council=os.getenv("USE_COUNCIL", "true").lower() == "true",
             rag_retriever=rag_retriever,
         )
+        if router_instance.council is not None and os.getenv("DISABLE_PROVIDER_HEALTH_PROBE", "false").lower() != "true":
+            router_instance.council.start_background_probe()
         safe_browsing_key = router_instance.url_signals.safe_browsing.api_key
         if safe_browsing_key and not safe_browsing_key.lower().startswith("your_"):
             logger.info("Safe Browsing configured; API key will be verified on the first URL lookup.")

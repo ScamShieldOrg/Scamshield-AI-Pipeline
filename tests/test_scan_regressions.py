@@ -25,7 +25,7 @@ def scan_stack(monkeypatch):
         "label": "HAM", "class_id": 0, "confidence": 0.636,
         "calibrated_scam_prob": 0.364, "latency_ms": 1,
     }
-    for key in ("openai_api_key", "anthropic_api_key", "groq_api_key"):
+    for key in ("openrouter_api_key", "openai_api_key", "anthropic_api_key", "groq_api_key"):
         setattr(router.council, key, "")
     router.council.gemini_api_key = "test-key"
     provider = AsyncMock(return_value={
