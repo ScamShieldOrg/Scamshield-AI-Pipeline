@@ -437,3 +437,43 @@ def test_hard_overall_timeout_caps_tier2_under_budget():
     assert elapsed < 1.2, f"Expected hard overall timeout ~0.5s, took {elapsed:.2f}s"
     assert res["degraded_fallback"] is True
     assert res["final_label"] == "UNKNOWN"
+    assert res["scam_type"] == "Không kết nối được chuyên gia AI (Tier 2)"
+    assert "Không kết nối được với chuyên gia AI (Tier 2)" in res["unified_rationale"]
+
+
+def test_openrouter_probe_detects_zero_account_credits_and_rejects_truncated_json():
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = ""
+    council.openai_api_key = ""
+
+    def fake_get(url, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 200
+        if "/auth/key" in url:
+            resp.json.return_value = {"data": {"limit_remaining": 50}}
+        elif "/credits" in url:
+            resp.json.return_value = {"data": {"total_credits": 0, "total_usage": 0.001}}
+        return resp
+
+    with patch("requests.get", side_effect=fake_get):
+        results = council.health_monitor.probe_all()
+
+    assert results["openrouter"].status == "DOWN"
+    assert results["openrouter"].detail == "insufficient_credits"
+
+    # Truncated JSON from OpenRouter must raise ValueError instead of guessing LOW-RISK
+    with patch("requests.post") as mock_post:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": '{\n  "role_id": "ROLE_PSYCHO_TEENCODE'}}]
+        }
+        mock_post.return_value = mock_resp
+
+        with pytest.raises(ValueError, match="Invalid or truncated JSON"):
+            asyncio.run(council._call_openrouter_api("gemini-3.5-flash", "msg", "sys"))
+
+        sent_payload = mock_post.call_args.kwargs["json"]
+        assert sent_payload["max_tokens"] == 1024
+        assert sent_payload["response_format"] == {"type": "json_object"}
