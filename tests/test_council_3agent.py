@@ -252,7 +252,7 @@ def test_openrouter_model_mapping_and_gemini_floor():
     from pipeline.forensic_council import resolve_openrouter_model
 
     assert resolve_openrouter_model("gpt-6.1-sol") == ("openai/gpt-6.1-sol", None)
-    assert resolve_openrouter_model("gemini-3.5-flash") == ("google/gemini-3.5-flash", None)
+    assert resolve_openrouter_model("gemini-3.5-flash") == ("google/gemini-3.5-flash", {"effort": "low"})
     assert resolve_openrouter_model("gpt-5.6-sol-low") == ("openai/gpt-5.6-sol", {"effort": "low"})
     assert resolve_openrouter_model("gpt-5.4-mini") == ("openai/gpt-5.4-mini", None)
     assert resolve_openrouter_model("deepseek-v4.1-flash") == ("deepseek/deepseek-v4.1-flash", None)
@@ -475,5 +475,6 @@ def test_openrouter_probe_detects_zero_account_credits_and_rejects_truncated_jso
             asyncio.run(council._call_openrouter_api("gemini-3.5-flash", "msg", "sys"))
 
         sent_payload = mock_post.call_args.kwargs["json"]
-        assert sent_payload["max_tokens"] == 1024
+        assert sent_payload["max_tokens"] == 2048
         assert sent_payload["response_format"] == {"type": "json_object"}
+        assert sent_payload["reasoning"] == {"effort": "low"}
