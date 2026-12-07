@@ -3,7 +3,14 @@
 import json
 from unittest.mock import MagicMock
 
-from pipeline.rag import MODEL_NAME, MODEL_REVISION, RagRetriever, normalize_tier2_input, format_rag_evidence
+from pipeline.rag import (
+    MODEL_NAME,
+    MODEL_REVISION,
+    RagRetriever,
+    RemoteBgeM3Embedder,
+    normalize_tier2_input,
+    format_rag_evidence,
+)
 from pipeline.rag_ingestion import RagIngestor
 from pipeline.two_tier_router import TwoTierRouter
 from pipeline.forensic_council import filter_cited_chunk_ids
@@ -238,3 +245,75 @@ def test_council_rejects_ungrounded_specialist_rationale():
     assert "Suy đoán không dẫn nguồn" not in votes["psycho"]["analysis"]
     assert result["tier2_telemetry"]["rag"]["retrieved_chunk_ids"] == [7]
     assert result["tier2_telemetry"]["rag"]["cited_chunk_ids"] == [7]
+
+
+def test_remote_embedder_posts_texts_with_bearer_and_validates_dims(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"vectors": [[0.5] + [0.0] * 1023]}
+
+    def fake_post(url, json, headers, timeout):
+        captured["url"] = url
+        captured["json"] = json
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setattr("requests.post", fake_post)
+    embedder = RemoteBgeM3Embedder("https://demo.ngrok-free.app/embed", token="secret-tok")
+    vectors = embedder.encode(["tin nhắn mẫu"])
+    assert len(vectors) == 1
+    assert len(vectors[0]) == 1024
+    assert captured["url"] == "https://demo.ngrok-free.app/embed"
+    assert captured["json"] == {"texts": ["tin nhắn mẫu"]}
+    assert captured["headers"]["Authorization"] == "Bearer secret-tok"
+
+
+def test_startup_uses_remote_embedder_when_url_configured(monkeypatch):
+    import api.app as api_module
+
+    monkeypatch.setattr(api_module, "router_instance", None)
+    monkeypatch.setattr(api_module.app.state, "rag_embedder", None, raising=False)
+    monkeypatch.setattr(api_module.app.state, "rag_ingestor", None, raising=False)
+    monkeypatch.setenv("RAG_ENABLED", "true")
+    monkeypatch.setenv("RAG_EMBEDDER_URL", "https://demo.ngrok-free.app/embed")
+    monkeypatch.setenv("RAG_EMBEDDER_TOKEN", "embed-secret")
+    monkeypatch.setenv("PHISHTANK_AUTO_DOWNLOAD", "false")
+    monkeypatch.setattr(api_module, "apply_rag_migration", lambda: None)
+    local_constructor = MagicMock()
+    monkeypatch.setattr(api_module, "BgeM3Embedder", local_constructor)
+    monkeypatch.setattr(api_module, "TwoTierRouter", MagicMock(return_value=object()))
+    ingestor = MagicMock()
+    monkeypatch.setattr(api_module, "RagIngestor", MagicMock(return_value=ingestor))
+
+    api_module.startup_event()
+
+    assert local_constructor.call_count == 0
+    assert isinstance(api_module.app.state.rag_embedder, RemoteBgeM3Embedder)
+    assert api_module.app.state.rag_embedder.endpoint_url == "https://demo.ngrok-free.app/embed"
+    assert api_module.app.state.rag_embedder.token == "embed-secret"
+    assert ingestor.start_daily_refresh.call_count == 1
+
+
+def test_rag_refresh_endpoint_requires_auth_and_triggers_ingestor(monkeypatch):
+    from fastapi.testclient import TestClient
+    import api.app as api_module
+
+    ingestor = MagicMock()
+    ingestor.refresh.return_value = {"ingested": 4, "failed": 0}
+    monkeypatch.setattr(api_module.app.state, "rag_ingestor", ingestor, raising=False)
+    client = TestClient(api_module.app)
+
+    unauth = client.post("/api/v1/rag/refresh")
+    assert unauth.status_code == 401
+    assert ingestor.refresh.call_count == 0
+
+    auth = client.post("/api/v1/rag/refresh", headers={"Authorization": "Bearer test-service-token"})
+    assert auth.status_code == 200
+    assert auth.json() == {"status": "ok", "counts": {"ingested": 4, "failed": 0}}
+    assert ingestor.refresh.call_count == 1

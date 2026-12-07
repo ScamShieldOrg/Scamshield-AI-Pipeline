@@ -39,7 +39,7 @@ from pipeline.verdict_contract import normalize_verdict
 from pipeline.tier2_cache import Tier2CacheManager
 from api.visobert_app import router as visobert_router
 from pipeline.persistence import check_database, ensure_core_schema, save_scan
-from pipeline.rag import BgeM3Embedder, RagRetriever, apply_rag_migration
+from pipeline.rag import BgeM3Embedder, RagRetriever, RemoteBgeM3Embedder, apply_rag_migration
 from pipeline.rag_ingestion import RagIngestor
 from scripts.update_phishtank import feed_path, main as download_phishtank_feed
 from api.schemas import (
@@ -71,7 +71,12 @@ app = FastAPI(
 # fine-tuned ViSoBERT checkpoint (models/visobert_finetuned/).
 app.include_router(visobert_router)
 
-PROTECTED_PATHS = frozenset({"/api/v1/scan", "/api/v1/scan/raw", "/api/v1/visobert/predict"})
+PROTECTED_PATHS = frozenset({
+    "/api/v1/scan",
+    "/api/v1/scan/raw",
+    "/api/v1/visobert/predict",
+    "/api/v1/rag/refresh",
+})
 
 
 def service_openapi():
@@ -158,12 +163,20 @@ def startup_event():
             try:
                 apply_rag_migration()
                 if app.state.rag_embedder is None:
-                    app.state.rag_embedder = BgeM3Embedder()
+                    remote_embedder_url = os.getenv("RAG_EMBEDDER_URL", "").strip()
+                    if remote_embedder_url:
+                        app.state.rag_embedder = RemoteBgeM3Embedder(
+                            endpoint_url=remote_embedder_url,
+                            token=os.getenv("RAG_EMBEDDER_TOKEN", ""),
+                        )
+                        logger.info("RAG configured with RemoteBgeM3Embedder: %s", remote_embedder_url)
+                    else:
+                        app.state.rag_embedder = BgeM3Embedder()
                 rag_retriever = RagRetriever(app.state.rag_embedder)
                 if app.state.rag_ingestor is None:
                     app.state.rag_ingestor = RagIngestor(app.state.rag_embedder)
                     app.state.rag_ingestor.start_daily_refresh()
-                logger.info("RAG BGE-M3 loaded once; ingestion and inference share the instance.")
+                logger.info("RAG embedder initialized once; ingestion and inference share the instance.")
             except Exception as rag_error:
                 logger.warning("RAG unavailable at startup: %s", type(rag_error).__name__)
         router_instance = TwoTierRouter(
@@ -582,6 +595,16 @@ def scan_message_raw(req: ScanRequest):
     if not router_instance:
         raise HTTPException(status_code=503, detail="AI Engine not initialized")
     return router_instance.classify(req.content, force_tier2=req.force_tier2, check_type=req.check_type)
+
+
+@app.post("/api/v1/rag/refresh")
+def refresh_rag_sources():
+    """Trigger an on-demand RAG ingestion refresh (e.g. after starting a remote embedder)."""
+    ingestor = getattr(app.state, "rag_ingestor", None)
+    if ingestor is None:
+        raise HTTPException(status_code=503, detail="RAG ingestor is not enabled or unavailable")
+    counts = ingestor.refresh()
+    return {"status": "ok", "counts": counts}
 
 
 if __name__ == "__main__":
