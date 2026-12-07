@@ -98,6 +98,49 @@ class BgeM3Embedder:
         return vectors
 
 
+class RemoteBgeM3Embedder:
+    """HTTP client for a remote BGE-M3 embedding service (e.g. Kaggle + ngrok)."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        token: str = "",
+        model_name: str = MODEL_NAME,
+        revision: str = MODEL_REVISION,
+        timeout: float = 30.0,
+    ):
+        self.endpoint_url = endpoint_url.strip()
+        if not self.endpoint_url:
+            raise ValueError("RAG_EMBEDDER_URL is required for RemoteBgeM3Embedder")
+        self.token = token.strip()
+        self.model_name = model_name
+        self.revision = revision
+        self.timeout = timeout
+
+    def encode(self, texts: list[str]) -> list[list[float]]:
+        import requests
+
+        if not texts:
+            return []
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        response = requests.post(
+            self.endpoint_url,
+            json={"texts": texts},
+            headers=headers,
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        vectors = payload.get("vectors")
+        if not isinstance(vectors, list) or len(vectors) != len(texts):
+            raise ValueError("Remote BGE-M3 embedder returned unexpected vector count")
+        if any(not isinstance(vector, list) or len(vector) != DIMENSIONS for vector in vectors):
+            raise ValueError("Remote BGE-M3 embedder returned unexpected embedding dimension")
+        return vectors
+
+
 def _calibrated_threshold(path: Path, model_name: str, revision: str) -> float | None:
     if not path.is_file():
         return None
