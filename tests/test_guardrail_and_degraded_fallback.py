@@ -85,5 +85,8 @@ def test_api_does_not_cache_unknown_or_degraded_fallback():
         resp = client.post("/api/v1/scan", json={"content": "test degraded cache skip", "check_type": "SMS"})
 
     assert resp.status_code == 200
-    assert resp.json()["data"]["verdict"]["risk_level"] == "UNKNOWN"
+    verdict = resp.json()["data"]["verdict"]
+    assert verdict["risk_level"] == "UNKNOWN"
+    assert verdict["analysis_status"] == "TIER2_FAILED"
+    assert verdict["warning_level"] == "UNVERIFIED"
     mock_store.assert_not_called()

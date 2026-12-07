@@ -440,7 +440,8 @@ def scan_message(req: ScanRequest):
         risk_score = round((1.0 - confidence) * 100.0, 1)
 
     # GĐ1: Xác định analysis_status trung thực
-    if routing_path == "TIER_1_GRACEFUL_DEGRADATION":
+    is_tier2_degraded = bool((raw_res.get("tier2_telemetry") or {}).get("degraded_fallback"))
+    if routing_path == "TIER_1_GRACEFUL_DEGRADATION" or is_tier2_degraded:
         analysis_status = "TIER2_FAILED"
     elif final_label in {"REVIEW", "SUSPICIOUS_REVIEW", "UNKNOWN"}:
         analysis_status = "INSUFFICIENT_EVIDENCE"

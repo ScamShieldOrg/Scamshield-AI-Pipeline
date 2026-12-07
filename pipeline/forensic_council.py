@@ -233,7 +233,33 @@ class ProviderHealthMonitor:
                     if isinstance(remaining, (int, float)) and remaining <= 0:
                         entry = ProviderHealth(provider, "DOWN", time.time(), round(ms, 1), detail="budget_exhausted")
                     else:
-                        entry = ProviderHealth(provider, "UP", time.time(), round(ms, 1), detail="ok")
+                        # Also verify account-level credit balance (0-token GET /credits)
+                        credits_detail = "ok"
+                        credits_down = False
+                        try:
+                            credits_url = f"{self._council.openrouter_base_url.rstrip('/')}/credits"
+                            cr = requests.get(
+                                credits_url,
+                                headers={"Authorization": f"Bearer {self._council.openrouter_api_key}"},
+                                timeout=self.timeout_seconds,
+                            )
+                            if cr.status_code == 200:
+                                cdata = cr.json().get("data", {})
+                                total_credits = cdata.get("total_credits")
+                                total_usage = cdata.get("total_usage", 0)
+                                if isinstance(total_credits, (int, float)) and isinstance(total_usage, (int, float)):
+                                    if (total_credits - total_usage) <= 0:
+                                        credits_down = True
+                                        credits_detail = "insufficient_credits"
+                        except Exception:
+                            pass
+                        entry = ProviderHealth(
+                            provider,
+                            "DOWN" if credits_down else "UP",
+                            time.time(),
+                            round((time.perf_counter() - t0) * 1000, 1),
+                            detail=credits_detail,
+                        )
 
             elif provider == "gemini":
                 if not self._council.gemini_api_key:
@@ -467,7 +493,8 @@ class ForensicCouncil:
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": 512,
+            "max_tokens": 1024,
+            "response_format": {"type": "json_object"},
             "stream": False,
         }
         if reasoning:
@@ -488,10 +515,12 @@ class ForensicCouncil:
         elif raw_text.startswith("```"):
             raw_text = raw_text.replace("```", "").strip()
         try:
-            return json.loads(raw_text)
-        except Exception:
-            vote = "SCAM" if "SCAM" in raw_text.upper() else "HAM"
-            return {"vote": vote, "confidence": 0.90, "analysis": raw_text[:200]}
+            parsed = json.loads(raw_text)
+        except Exception as exc:
+            raise ValueError(f"Invalid or truncated JSON from OpenRouter ({or_model}): {raw_text[:120]}") from exc
+        if not isinstance(parsed, dict) or "vote" not in parsed:
+            raise ValueError(f"OpenRouter ({or_model}) JSON missing 'vote' field")
+        return parsed
 
     def _has_any_remote_key(self) -> bool:
         return bool(
@@ -1177,16 +1206,24 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
             "UNKNOWN": "⚠️ KHÔNG XÁC ĐỊNH / VÙNG PHÂN VÂN (UNKNOWN - CẦN THẨM ĐỊNH THÊM)",
         }
         voting_desc = "Kích hoạt Early-Exit Fast-Path" if early_exit_triggered else f"Biểu quyết đầy đủ {len(completed_results)} chuyên gia AI"
-        unified_rationale = (
-            f"**Kết luận Đánh Giá Đa Chiều Từ AI:** {conclusion_map.get(final_label, final_label)}.\n"
-            f"Tỷ lệ đồng thuận điều chỉnh: {weighted_scam_prob*100:.1f}%. ({voting_desc}).\n"
-            + "\n".join(analyses)
-        )
+        if is_degraded_majority:
+            unified_rationale = (
+                "Không kết nối được với chuyên gia AI (Tier 2) do quá thời gian chờ hoặc dịch vụ AI tạm gián đoạn. "
+                "Hệ thống trả về trạng thái chưa xác định (UNKNOWN), vui lòng thử lại sau hoặc tự xác minh qua kênh chính thức."
+            )
+        else:
+            unified_rationale = (
+                f"**Kết luận Đánh Giá Đa Chiều Từ AI:** {conclusion_map.get(final_label, final_label)}.\n"
+                f"Tỷ lệ đồng thuận điều chỉnh: {weighted_scam_prob*100:.1f}%. ({voting_desc}).\n"
+                + "\n".join(analyses)
+            )
 
         total_api_calls = sum(r.get("api_calls_count", 0) for r in completed_results)
 
         computed_scam_type = "Thông báo dịch vụ & Không phát hiện lừa đảo"
-        if final_label == "SCAM-RISK":
+        if is_degraded_majority:
+            computed_scam_type = "Không kết nối được chuyên gia AI (Tier 2)"
+        elif final_label == "SCAM-RISK":
             msg_lower = (message or "").lower()
             has_bank = any("bank" in r.get("role_id", "").lower() and r.get("vote") == "SCAM-RISK" for r in completed_results)
             has_psycho = any("psycho" in r.get("role_id", "").lower() and r.get("vote") == "SCAM-RISK" for r in completed_results)

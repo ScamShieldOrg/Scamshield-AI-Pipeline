@@ -457,9 +457,12 @@ class TwoTierRouter:
             "final_confidence": t1_confidence,
             "is_scam": False,
             "is_unknown": True,
-            "scam_type": "Tier 1 Ambiguous (Tier 2 Offline - Human Audit Required)",
+            "scam_type": "Không kết nối được chuyên gia AI (Tier 2)",
             "risk_level": "MEDIUM",
-            "explanation": f"Tier 2 không khả dụng ({err_msg}). Tầng 1 phân vân ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%). Hệ thống gắn cờ UNKNOWN để chuyên viên hậu kiểm.",
+            "explanation": (
+                f"Không kết nối được với chuyên gia AI (Tier 2) ({err_msg}). "
+                f"Tầng 1 phân vân ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%), hệ thống trả về trạng thái chưa xác định (UNKNOWN)."
+            ),
             "routing_path": "TIER_1_GRACEFUL_DEGRADATION",
             "routing_reason": f"Tầng 1 phân vân ({t1_confidence*100:.1f}%), nhưng Tầng 2 Cloud tạm thời không khả dụng ({err_msg}) -> Cần kiểm toán con người (Epistemic Caution).",
             "tier_used": "Tier 1 (Graceful Degradation Mode)",
