@@ -108,7 +108,7 @@ OPENROUTER_MODEL_MAP: Dict[str, Tuple[str, Optional[Dict[str, Any]]]] = {
     "gpt-5.6-sol": ("openai/gpt-5.6-sol", None),
     "gpt-5.4-mini": ("openai/gpt-5.4-mini", None),
     "deepseek-v4.1-flash": ("deepseek/deepseek-v4.1-flash", None),
-    "gemini-3.5-flash": ("google/gemini-3.5-flash", None),
+    "gemini-3.5-flash": ("google/gemini-3.5-flash", {"effort": "low"}),
     "gemini-3.5-flash-lite": ("google/gemini-3.5-flash-lite", None),
     "gemini-3.8-flash": ("google/gemini-3.8-flash", None),
 }
@@ -493,7 +493,7 @@ class ForensicCouncil:
                 {"role": "user", "content": prompt},
             ],
             "temperature": 0.1,
-            "max_tokens": 1024,
+            "max_tokens": 2048,
             "response_format": {"type": "json_object"},
             "stream": False,
         }
