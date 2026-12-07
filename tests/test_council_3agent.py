@@ -246,3 +246,194 @@ def test_defender_veto_applies_when_ambiguous():
     # Defender should intervene and reduce false positive alarm
     assert consensus["defender_intervened"] is True
     assert consensus["final_label"] in ["LOW-RISK", "UNKNOWN"]
+
+
+def test_openrouter_model_mapping_and_gemini_floor():
+    from pipeline.forensic_council import resolve_openrouter_model
+
+    assert resolve_openrouter_model("gpt-6.1-sol") == ("openai/gpt-6.1-sol", None)
+    assert resolve_openrouter_model("gemini-3.5-flash") == ("google/gemini-3.5-flash", None)
+    assert resolve_openrouter_model("gpt-5.6-sol-low") == ("openai/gpt-5.6-sol", {"effort": "low"})
+    assert resolve_openrouter_model("gpt-5.4-mini") == ("openai/gpt-5.4-mini", None)
+    assert resolve_openrouter_model("deepseek-v4.1-flash") == ("deepseek/deepseek-v4.1-flash", None)
+    assert resolve_openrouter_model("gemini-3.5-flash-lite") == ("google/gemini-3.5-flash-lite", None)
+    assert resolve_openrouter_model("gpt-6.2-sol") == ("openai/gpt-6.2-sol", None)
+    assert resolve_openrouter_model("gemini-2.5-flash") == ("google/gemini-3.5-flash-lite", None)
+
+
+def test_provider_priority_openrouter_then_gemini_then_shopaikey():
+    import requests
+
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = "gem-test-key"
+    council.openai_api_key = "vibi-test-key"
+
+    assert council.provider_priority == ["openrouter", "gemini", "shopaikey"]
+
+    spec = council.specialists["cyber_financial_analyst"]
+    chain = [spec["primary_maker_model"], spec["secondary_checker_model"]] + spec["standby_priority_chain"]
+    plan = council._build_dispatch_plan(chain)
+
+    # OpenRouter gets the full model chain in exact order first
+    assert plan[:len(chain)] == [("openrouter", m) for m in chain]
+    # Gemini gets the Gemini models next in exact chain order
+    gemini_start = len(chain)
+    assert plan[gemini_start:gemini_start + 2] == [
+        ("gemini", "gemini-3.5-flash"),
+        ("gemini", "gemini-3.5-flash-lite"),
+    ]
+    # shopAIKey gets the non-Gemini models last in exact chain order
+    shop_models = [m for m in chain if "gemini" not in m]
+    assert plan[gemini_start + 2:] == [("shopaikey", m) for m in shop_models]
+
+    # Verify runtime failover: OpenRouter 402 trips provider immediately -> Gemini fails -> shopAIKey succeeds
+    calls = []
+
+    async def fail_openrouter(model, prompt, system_prompt):
+        calls.append(("openrouter", model))
+        err_resp = MagicMock()
+        err_resp.status_code = 402
+        raise requests.HTTPError("402 Payment Required", response=err_resp)
+
+    async def fail_gemini(model, prompt, system_prompt):
+        calls.append(("gemini", model))
+        raise RuntimeError("Gemini quota exhausted")
+
+    async def ok_shopaikey(model, prompt, system_prompt):
+        calls.append(("shopaikey", model))
+        return {
+            "vote": "LOW-RISK",
+            "scam_prob": 0.1,
+            "confidence": 0.9,
+            "risk_level": "LOW",
+            "key_cues": [],
+            "analysis": "Safe",
+        }
+
+    with (
+        patch.object(council, "_call_openrouter_api", side_effect=fail_openrouter),
+        patch.object(council, "_call_gemini_api", side_effect=fail_gemini),
+        patch.object(council, "_call_vibi_api", side_effect=ok_shopaikey),
+    ):
+        res = asyncio.run(council._execute_agent("cyber_financial_analyst", spec, "OTP cua ban la 123456"))
+
+    assert res["status"] == "SUCCESS"
+    assert res["provider_used"] == "shopaikey"
+    assert res["model_used"] == "gpt-6.1-sol"
+    # OpenRouter only called once before 402 tripped provider circuit breaker
+    assert calls == [
+        ("openrouter", "gpt-6.1-sol"),
+        ("gemini", "gemini-3.5-flash"),
+        ("gemini", "gemini-3.5-flash-lite"),
+        ("shopaikey", "gpt-6.1-sol"),
+    ]
+
+
+def test_background_health_probe_0_token_and_skips_down_provider():
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = "gem-test-key"
+    council.openai_api_key = "vibi-test-key"
+
+    assert council.timeout_per_agent_seconds == 6.0
+    assert council.overall_timeout_seconds == 10.0
+    assert council.overall_timeout_seconds <= 12.0
+    assert council.hedge_delay_seconds == 2.5
+
+    def fake_get(url, **kwargs):
+        resp = MagicMock()
+        if "/auth/key" in url:
+            resp.status_code = 200
+            resp.json.return_value = {"data": {"limit_remaining": 0}}
+        elif "generativelanguage.googleapis.com" in url:
+            resp.status_code = 200
+            resp.json.return_value = {"models": [{"name": "models/gemini-3.5-flash"}]}
+        else:
+            resp.status_code = 503
+            resp.json.return_value = {}
+        return resp
+
+    with patch("requests.get", side_effect=fake_get):
+        results = council.health_monitor.probe_all()
+
+    assert results["openrouter"].status == "DOWN"
+    assert results["openrouter"].detail == "budget_exhausted"
+    assert results["gemini"].status == "UP"
+    assert results["shopaikey"].status == "DOWN"
+
+    spec = council.specialists["cyber_financial_analyst"]
+    chain = [spec["primary_maker_model"], spec["secondary_checker_model"]] + spec["standby_priority_chain"]
+    plan = council._build_dispatch_plan(chain)
+    assert all(prov == "gemini" for prov, _ in plan)
+    assert [m for _, m in plan] == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+
+
+def test_hedged_fallback_fires_after_delay_and_cancels_slow_primary():
+    import time
+
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = "gem-test-key"
+    council.openai_api_key = ""
+    council.hedge_delay_seconds = 0.15
+    council.timeout_per_agent_seconds = 2.0
+
+    spec = council.specialists["cyber_financial_analyst"]
+
+    async def slow_openrouter(model, prompt, system_prompt):
+        await asyncio.sleep(5.0)
+        return {"vote": "SCAM-RISK", "scam_prob": 0.9, "confidence": 0.9}
+
+    async def fast_gemini(model, prompt, system_prompt):
+        await asyncio.sleep(0.05)
+        return {
+            "vote": "LOW-RISK",
+            "scam_prob": 0.1,
+            "confidence": 0.9,
+            "risk_level": "LOW",
+            "key_cues": [],
+            "analysis": "Fast hedge winner",
+        }
+
+    t0 = time.perf_counter()
+    with (
+        patch.object(council, "_call_openrouter_api", side_effect=slow_openrouter),
+        patch.object(council, "_call_gemini_api", side_effect=fast_gemini),
+    ):
+        res = asyncio.run(council._execute_agent("cyber_financial_analyst", spec, "OTP cua ban la 123456"))
+    elapsed = time.perf_counter() - t0
+
+    assert res["status"] == "SUCCESS"
+    assert res["provider_used"] == "gemini"
+    assert res["model_used"] == "gemini-3.5-flash"
+    assert elapsed < 0.8, f"Expected hedged fallback < 0.8s, took {elapsed:.2f}s"
+
+
+def test_hard_overall_timeout_caps_tier2_under_budget():
+    import time
+
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = "gem-test-key"
+    council.openai_api_key = "vibi-test-key"
+    council.timeout_per_agent_seconds = 2.0
+    council.overall_timeout_seconds = 0.5
+    council.hedge_delay_seconds = 0.15
+
+    async def hang_forever(model, prompt, system_prompt):
+        await asyncio.sleep(5.0)
+        return {"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9}
+
+    t0 = time.perf_counter()
+    with (
+        patch.object(council, "_call_openrouter_api", side_effect=hang_forever),
+        patch.object(council, "_call_gemini_api", side_effect=hang_forever),
+        patch.object(council, "_call_vibi_api", side_effect=hang_forever),
+    ):
+        res = asyncio.run(council.evaluate_council("Tin nhan test timeout"))
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 1.2, f"Expected hard overall timeout ~0.5s, took {elapsed:.2f}s"
+    assert res["degraded_fallback"] is True
+    assert res["final_label"] == "UNKNOWN"

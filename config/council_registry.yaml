@@ -21,7 +21,14 @@ execution_policy:
   max_parallel_workers: 3
   timeout_per_agent_seconds: 6.0
   overall_timeout_seconds: 10.0
+  hedge_delay_seconds: 2.5
+  health_probe_interval_seconds: 60.0
+  health_probe_timeout_seconds: 3.0
   temperature_default: 0.1
+  provider_priority:
+    - "openrouter"
+    - "gemini"
+    - "shopaikey"
 
 circuit_breaker:
   failure_threshold: 3

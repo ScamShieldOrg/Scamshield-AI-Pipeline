@@ -27,7 +27,10 @@ import json
 import logging
 import asyncio
 import re
-from typing import Dict, List, Optional, Any, Tuple
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Any, Tuple, Set
 import yaml
 import requests
 from dotenv import load_dotenv
@@ -88,11 +91,244 @@ class CircuitBreaker:
         fails = self.consecutive_failures.get(model_name, 0) + 1
         self.consecutive_failures[model_name] = fails
         if fails >= self.failure_threshold:
-            self.cooldown_until[model_name] = time.time() + self.cooldown_seconds
-            logger.warning(
-                f"CircuitBreaker OPEN for '{model_name}'. Cooldown {self.cooldown_seconds}s "
-                f"due to {fails} consecutive errors."
+            self.trip(model_name, reason=f"{fails} consecutive errors")
+
+    def trip(self, key: str, reason: str = "provider error"):
+        self.cooldown_until[key] = time.time() + self.cooldown_seconds
+        logger.warning(
+            f"CircuitBreaker OPEN for '{key}'. Cooldown {self.cooldown_seconds}s "
+            f"due to {reason}."
+        )
+
+
+OPENROUTER_MODEL_MAP: Dict[str, Tuple[str, Optional[Dict[str, Any]]]] = {
+    "gpt-6.1-sol": ("openai/gpt-6.1-sol", None),
+    "gpt-6.2-sol": ("openai/gpt-6.2-sol", None),
+    "gpt-5.6-sol-low": ("openai/gpt-5.6-sol", {"effort": "low"}),
+    "gpt-5.6-sol": ("openai/gpt-5.6-sol", None),
+    "gpt-5.4-mini": ("openai/gpt-5.4-mini", None),
+    "deepseek-v4.1-flash": ("deepseek/deepseek-v4.1-flash", None),
+    "gemini-3.5-flash": ("google/gemini-3.5-flash", None),
+    "gemini-3.5-flash-lite": ("google/gemini-3.5-flash-lite", None),
+    "gemini-3.8-flash": ("google/gemini-3.8-flash", None),
+}
+
+
+def resolve_openrouter_model(model: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Map canonical council model slug to OpenRouter model ID and optional reasoning config."""
+    key = model.strip().lower()
+    if key in OPENROUTER_MODEL_MAP:
+        return OPENROUTER_MODEL_MAP[key]
+    if "/" in key:
+        if any(key.startswith(p) for p in ("google/gemini-1.", "google/gemini-2.")):
+            logger.warning(f"Guardrail triggered: Rejecting '{key}' (< Gemini 3.5). Promoting to google/gemini-3.5-flash-lite.")
+            return ("google/gemini-3.5-flash-lite", None)
+        return (key, None)
+    if any(key.startswith(p) for p in ("gemini-1.", "gemini-2.")):
+        logger.warning(f"Guardrail triggered: Rejecting '{key}' (< Gemini 3.5). Promoting to google/gemini-3.5-flash-lite.")
+        return ("google/gemini-3.5-flash-lite", None)
+    if key.startswith(("gpt-", "o1", "o3", "o4")):
+        return (f"openai/{key}", None)
+    if "gemini" in key:
+        return (f"google/{key}", None)
+    if "deepseek" in key:
+        return (f"deepseek/{key}", None)
+    if "claude" in key:
+        return (f"anthropic/{key}", None)
+    return (key, None)
+
+
+@dataclass
+class ProviderHealth:
+    provider: str
+    status: str = "UNKNOWN"  # "UNKNOWN" | "UP" | "DOWN"
+    checked_at: float = 0.0
+    latency_ms: Optional[float] = None
+    available_models: Set[str] = field(default_factory=set)
+    detail: str = ""
+
+
+class ProviderHealthMonitor:
+    """0-token background metadata prober for OpenRouter, Gemini, and shopAIKey."""
+
+    def __init__(self, council: "ForensicCouncil", timeout_seconds: float = 3.0):
+        self._council = council
+        self.timeout_seconds = timeout_seconds
+        self._lock = threading.Lock()
+        self._health: Dict[str, ProviderHealth] = {}
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._interval_seconds: float = 60.0
+
+    def is_down(self, provider: str) -> bool:
+        with self._lock:
+            entry = self._health.get(provider)
+            if not entry or entry.status != "DOWN":
+                return False
+            # Expire stale DOWN states after 2 probe intervals so recovery is always possible
+            if entry.checked_at > 0 and (time.time() - entry.checked_at) > max(self._interval_seconds * 2.0, 120.0):
+                return False
+            return True
+
+    def mark_down(self, provider: str, detail: str = "runtime_error"):
+        with self._lock:
+            existing = self._health.get(provider)
+            models = existing.available_models if existing else set()
+            self._health[provider] = ProviderHealth(
+                provider=provider,
+                status="DOWN",
+                checked_at=time.time(),
+                latency_ms=None,
+                available_models=models,
+                detail=detail,
             )
+
+    def mark_up(self, provider: str, latency_ms: Optional[float] = None, detail: str = "ok"):
+        with self._lock:
+            existing = self._health.get(provider)
+            models = existing.available_models if existing else set()
+            self._health[provider] = ProviderHealth(
+                provider=provider,
+                status="UP",
+                checked_at=time.time(),
+                latency_ms=round(latency_ms, 1) if latency_ms is not None else None,
+                available_models=models,
+                detail=detail,
+            )
+
+    def snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {
+                k: {
+                    "status": v.status,
+                    "latency_ms": v.latency_ms,
+                    "detail": v.detail,
+                    "checked_at": v.checked_at,
+                    "models_count": len(v.available_models),
+                }
+                for k, v in self._health.items()
+            }
+
+    def probe_provider(self, provider: str) -> ProviderHealth:
+        """Run a 0-token metadata GET against a single provider."""
+        t0 = time.perf_counter()
+        try:
+            if provider == "openrouter":
+                if not self._council.openrouter_api_key:
+                    return ProviderHealth(provider, "DOWN", time.time(), detail="missing_key")
+                url = f"{self._council.openrouter_base_url.rstrip('/')}/auth/key"
+                resp = requests.get(
+                    url,
+                    headers={"Authorization": f"Bearer {self._council.openrouter_api_key}"},
+                    timeout=self.timeout_seconds,
+                )
+                ms = (time.perf_counter() - t0) * 1000
+                if resp.status_code != 200:
+                    entry = ProviderHealth(provider, "DOWN", time.time(), round(ms, 1), detail=f"HTTP {resp.status_code}")
+                else:
+                    data = resp.json().get("data", {})
+                    remaining = data.get("limit_remaining")
+                    if remaining is None:
+                        remaining = (data.get("effective_budget") or {}).get("remaining_usd")
+                    if isinstance(remaining, (int, float)) and remaining <= 0:
+                        entry = ProviderHealth(provider, "DOWN", time.time(), round(ms, 1), detail="budget_exhausted")
+                    else:
+                        entry = ProviderHealth(provider, "UP", time.time(), round(ms, 1), detail="ok")
+
+            elif provider == "gemini":
+                if not self._council.gemini_api_key:
+                    return ProviderHealth(provider, "DOWN", time.time(), detail="missing_key")
+                url = "https://generativelanguage.googleapis.com/v1beta/models"
+                resp = requests.get(
+                    url,
+                    headers={"x-goog-api-key": self._council.gemini_api_key},
+                    params={"pageSize": 50},
+                    timeout=self.timeout_seconds,
+                )
+                ms = (time.perf_counter() - t0) * 1000
+                if resp.status_code != 200:
+                    entry = ProviderHealth(provider, "DOWN", time.time(), round(ms, 1), detail=f"HTTP {resp.status_code}")
+                else:
+                    models = {
+                        m.get("name", "").replace("models/", "").lower()
+                        for m in resp.json().get("models", [])
+                        if isinstance(m, dict) and m.get("name")
+                    }
+                    entry = ProviderHealth(provider, "UP", time.time(), round(ms, 1), models, detail="ok")
+
+            elif provider in ("shopaikey", "vibi"):
+                key = self._council.openai_api_key or self._council.anthropic_api_key
+                if not key:
+                    return ProviderHealth("shopaikey", "DOWN", time.time(), detail="missing_key")
+                url = f"{self._council.vibi_base_url.rstrip('/')}/models"
+                resp = requests.get(
+                    url,
+                    headers={"Authorization": f"Bearer {key}"},
+                    timeout=self.timeout_seconds,
+                )
+                ms = (time.perf_counter() - t0) * 1000
+                if resp.status_code != 200:
+                    entry = ProviderHealth("shopaikey", "DOWN", time.time(), round(ms, 1), detail=f"HTTP {resp.status_code}")
+                else:
+                    models = {
+                        str(m.get("id", "")).lower()
+                        for m in resp.json().get("data", [])
+                        if isinstance(m, dict) and m.get("id")
+                    }
+                    entry = ProviderHealth("shopaikey", "UP", time.time(), round(ms, 1), models, detail="ok")
+            else:
+                entry = ProviderHealth(provider, "UNKNOWN", time.time(), detail="unsupported")
+        except Exception as exc:
+            ms = (time.perf_counter() - t0) * 1000
+            entry = ProviderHealth(provider, "DOWN", time.time(), round(ms, 1), detail=type(exc).__name__)
+
+        with self._lock:
+            self._health[entry.provider] = entry
+        return entry
+
+    def probe_all(self) -> Dict[str, ProviderHealth]:
+        """Probe all configured providers concurrently (0 tokens)."""
+        targets: List[str] = []
+        for raw_p in self._council.provider_priority:
+            p = "shopaikey" if raw_p in ("shopaikey", "vibi") else raw_p
+            if p == "openrouter" and self._council.openrouter_api_key:
+                targets.append(p)
+            elif p == "gemini" and self._council.gemini_api_key:
+                targets.append(p)
+            elif p == "shopaikey" and (self._council.openai_api_key or self._council.anthropic_api_key):
+                targets.append(p)
+        if not targets:
+            return {}
+        results: Dict[str, ProviderHealth] = {}
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            for entry in pool.map(self.probe_provider, targets):
+                results[entry.provider] = entry
+        logger.info(
+            "Provider health probe: "
+            + ", ".join(f"{k}={v.status}({v.detail})" for k, v in results.items())
+        )
+        return results
+
+    def start(self, interval_seconds: float = 60.0):
+        """Start periodic daemon thread probing configured providers."""
+        if self._thread and self._thread.is_alive():
+            return
+        self._interval_seconds = max(float(interval_seconds), 5.0)
+        self._stop_event.clear()
+
+        def _loop():
+            while not self._stop_event.is_set():
+                try:
+                    self.probe_all()
+                except Exception as exc:
+                    logger.warning(f"Background provider health probe error: {exc}")
+                self._stop_event.wait(self._interval_seconds)
+
+        self._thread = threading.Thread(target=_loop, name="council-provider-health", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop_event.set()
 
 
 class ForensicCouncil:
@@ -119,17 +355,41 @@ class ForensicCouncil:
             cooldown_seconds=self.cb_cfg.get("cooldown_seconds", 300),
         )
 
+        # Execution timeouts & hedging policy
+        exec_policy = self.config.get("execution_policy", {})
+        self.timeout_per_agent_seconds = float(exec_policy.get("timeout_per_agent_seconds", 6.0))
+        self.overall_timeout_seconds = float(exec_policy.get("overall_timeout_seconds", 10.0))
+        self.hedge_delay_seconds = float(exec_policy.get("hedge_delay_seconds", 2.5))
+        self.health_probe_interval_seconds = float(exec_policy.get("health_probe_interval_seconds", 60.0))
+        self.health_probe_timeout_seconds = float(exec_policy.get("health_probe_timeout_seconds", 3.0))
+
         # API Keys & URLs
+        self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY") or ""
+        self.openrouter_base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
         self.gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
         self.groq_api_key = os.getenv("GROQ_API_KEY") or ""
         self.openai_api_key = os.getenv("OPENAI_API_KEY") or ""
         self.anthropic_api_key = os.getenv("ANTHROPIC_API_KEY") or ""
         self.vibi_base_url = os.getenv("VIBI_BASE_URL", "https://api.shopaikey.com/v1")
+        self.provider_priority: List[str] = exec_policy.get(
+            "provider_priority", ["openrouter", "gemini", "shopaikey"]
+        )
+        self.health_monitor = ProviderHealthMonitor(
+            self, timeout_seconds=self.health_probe_timeout_seconds
+        )
 
         logger.info(
             f"ForensicCouncil initialized with {len(self.specialists)} specialists. "
             f"Early-Exit = {self.config.get('council_metadata', {}).get('early_exit_enabled', True)}"
         )
+
+    def start_background_probe(self):
+        """Start background 0-token provider health probing."""
+        self.health_monitor.start(interval_seconds=self.health_probe_interval_seconds)
+
+    def stop_background_probe(self):
+        """Stop background provider health probing."""
+        self.health_monitor.stop()
 
     def _load_config(self) -> Dict[str, Any]:
         try:
@@ -173,23 +433,12 @@ class ForensicCouncil:
         }
 
         loop = asyncio.get_event_loop()
+        req_timeout = max(1.0, float(self.timeout_per_agent_seconds))
+
         def _sync_post():
-            last_exc = None
-            for attempt in range(2):
-                try:
-                    resp = requests.post(url, headers=headers, json=payload, timeout=15.0)
-                    if resp.status_code == 503 and attempt == 0:
-                        time.sleep(1.2)
-                        continue
-                    resp.raise_for_status()
-                    return resp.json()
-                except requests.HTTPError as exc:
-                    last_exc = exc
-                    if exc.response is not None and exc.response.status_code == 503 and attempt == 0:
-                        time.sleep(1.2)
-                        continue
-                    raise
-            raise last_exc
+            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
+            resp.raise_for_status()
+            return resp.json()
 
         data = await loop.run_in_executor(None, _sync_post)
         raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
@@ -198,6 +447,90 @@ class ForensicCouncil:
         elif raw_text.startswith("```"):
             raw_text = raw_text.replace("```", "").strip()
         return json.loads(raw_text)
+
+    async def _call_openrouter_api(self, model: str, prompt: str, system_prompt: str) -> Dict[str, Any]:
+        """Calls OpenRouter OpenAI-compatible REST API with canonical-to-OpenRouter model mapping."""
+        if not self.openrouter_api_key:
+            raise ValueError("OPENROUTER_API_KEY missing")
+
+        or_model, reasoning = resolve_openrouter_model(model)
+        url = f"{self.openrouter_base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "ScamShield-VN",
+        }
+        payload: Dict[str, Any] = {
+            "model": or_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.1,
+            "max_tokens": 512,
+            "stream": False,
+        }
+        if reasoning:
+            payload["reasoning"] = reasoning
+
+        loop = asyncio.get_event_loop()
+        req_timeout = max(1.0, float(self.timeout_per_agent_seconds))
+
+        def _sync_post():
+            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
+            resp.raise_for_status()
+            return resp.json()
+
+        data = await loop.run_in_executor(None, _sync_post)
+        raw_text = data["choices"][0]["message"]["content"].strip()
+        if raw_text.startswith("```json"):
+            raw_text = raw_text.replace("```json", "").replace("```", "").strip()
+        elif raw_text.startswith("```"):
+            raw_text = raw_text.replace("```", "").strip()
+        try:
+            return json.loads(raw_text)
+        except Exception:
+            vote = "SCAM" if "SCAM" in raw_text.upper() else "HAM"
+            return {"vote": vote, "confidence": 0.90, "analysis": raw_text[:200]}
+
+    def _has_any_remote_key(self) -> bool:
+        return bool(
+            self.openrouter_api_key
+            or self.gemini_api_key
+            or self.openai_api_key
+            or self.anthropic_api_key
+            or self.groq_api_key
+        )
+
+    def _build_dispatch_plan(self, chain: List[str]) -> List[Tuple[str, str]]:
+        """Build ordered (provider, model) dispatch plan respecting provider_priority, health, and model order."""
+        plan: List[Tuple[str, str]] = []
+        for raw_provider in self.provider_priority:
+            provider = str(raw_provider).strip().lower()
+            canonical_provider = "shopaikey" if provider in ("shopaikey", "vibi") else provider
+            if self.health_monitor.is_down(canonical_provider):
+                logger.info(f"Skipping provider '{canonical_provider}' (health probe marked DOWN).")
+                continue
+            if canonical_provider == "openrouter" and self.openrouter_api_key:
+                for m in chain:
+                    plan.append(("openrouter", m))
+            elif canonical_provider == "gemini" and self.gemini_api_key:
+                gemini_models = [m for m in chain if "gemini" in m.lower()]
+                if not gemini_models:
+                    gemini_models = ["gemini-3.5-flash-lite"]
+                for m in gemini_models:
+                    plan.append(("gemini", m))
+            elif canonical_provider == "shopaikey" and (self.openai_api_key or self.anthropic_api_key):
+                for m in chain:
+                    ml = m.lower()
+                    if any(tok in ml for tok in ("gpt", "sol", "deepseek", "claude")):
+                        plan.append(("shopaikey", m))
+            elif canonical_provider == "groq" and self.groq_api_key:
+                for m in chain:
+                    ml = m.lower()
+                    if any(tok in ml for tok in ("llama", "qwen", "mixtral", "groq")):
+                        plan.append(("groq", m))
+        return plan
 
     async def _call_vibi_api(self, model: str, prompt: str, system_prompt: str) -> Dict[str, Any]:
         """Calls OpenAI-compatible proxy (api.shopaikey.com) for GPT, DeepSeek, and Claude models."""
@@ -222,8 +555,10 @@ class ForensicCouncil:
         }
 
         loop = asyncio.get_event_loop()
+        req_timeout = max(1.0, float(self.timeout_per_agent_seconds))
+
         def _sync_post():
-            resp = requests.post(url, headers=headers, json=payload, timeout=18.0)
+            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
             resp.raise_for_status()
             return resp.json()
 
@@ -330,68 +665,186 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         secondary = spec.get("secondary_checker_model")
         raw_chain = [primary, secondary] + spec.get("standby_priority_chain", [])
         chain = [m for m in raw_chain if m]
+        dispatch_plan = self._build_dispatch_plan(chain)
         last_error = ""
         api_calls_count = 0
 
-        for model_candidate in chain:
-            if not model_candidate:
-                continue
-            if not self.circuit_breaker.is_available(model_candidate):
-                logger.info(f"Skipping {model_candidate} for {role_id} (Circuit open).")
-                continue
+        provider_callers = {
+            "openrouter": self._call_openrouter_api,
+            "gemini": self._call_gemini_api,
+            "shopaikey": self._call_vibi_api,
+            "groq": self._call_groq_api,
+        }
 
-            try:
-                # Try calling live API if keys available
-                parsed_result = None
-                api_calls_count += 1
-                if ("gpt" in model_candidate or "sol" in model_candidate or "deepseek" in model_candidate or "claude" in model_candidate) and (self.openai_api_key or self.anthropic_api_key):
-                    parsed_result = await self._call_vibi_api(model_candidate, user_prompt, system_prompt)
-                elif "gemini" in model_candidate and self.gemini_api_key:
-                    parsed_result = await self._call_gemini_api(model_candidate, user_prompt, system_prompt)
-                elif ("llama" in model_candidate or "qwen" in model_candidate or "mixtral" in model_candidate or "groq" in model_candidate) and self.groq_api_key:
-                    parsed_result = await self._call_groq_api(model_candidate, user_prompt, system_prompt)
-                elif self.gemini_api_key:
-                    parsed_result = await self._call_gemini_api("gemini-3.5-flash-lite", user_prompt, system_prompt)
-                elif self.openai_api_key:
-                    parsed_result = await self._call_vibi_api("gpt-6.1-sol", user_prompt, system_prompt)
-                else:
-                    api_calls_count -= 1  # Not a remote API call
-                    # Deterministic heuristic fallback when external multi-provider keys are absent
-                    parsed_result = self._local_heuristic_agent_eval(role_key, message)
+        if not dispatch_plan and not self._has_any_remote_key():
+            parsed_result = self._local_heuristic_agent_eval(role_key, message)
+            elapsed_ms = (time.perf_counter() - start_time) * 1000
+            raw_vote = str(parsed_result.get("vote", "LOW-RISK")).upper()
+            if any(kw in raw_vote for kw in ["SCAM", "DANGER"]):
+                norm_vote = "SCAM-RISK"
+            elif any(kw in raw_vote for kw in ["HAM", "SAFE", "LOW"]):
+                norm_vote = "LOW-RISK"
+            else:
+                norm_vote = "UNKNOWN"
+            return {
+                "role_key": role_key,
+                "role_id": role_id,
+                "display_name": display_name,
+                "model_used": chain[0] if chain else "local-rule-fallback",
+                "provider_used": "local",
+                "weight": weight,
+                "vote": norm_vote,
+                "scam_prob": float(parsed_result.get("scam_prob", 0.5)),
+                "confidence": float(parsed_result.get("confidence", 0.85)),
+                "risk_level": parsed_result.get("risk_level", "LOW"),
+                "key_cues": parsed_result.get("key_cues", []),
+                "analysis": parsed_result.get("analysis", "Phân tích hoàn tất."),
+                "cited_chunk_ids": filter_cited_chunk_ids(parsed_result.get("cited_chunk_ids"), rag_evidence),
+                "latency_ms": round(elapsed_ms, 2),
+                "api_calls_count": 0,
+                "status": "SUCCESS",
+            }
 
-                elapsed_ms = (time.perf_counter() - start_time) * 1000
-                self.circuit_breaker.record_success(model_candidate)
+        if not dispatch_plan:
+            last_error = "All configured providers marked DOWN by health probe"
 
-                raw_vote = str(parsed_result.get("vote", "LOW-RISK")).upper()
-                if any(kw in raw_vote for kw in ["SCAM", "DANGER"]):
-                    norm_vote = "SCAM-RISK"
-                elif any(kw in raw_vote for kw in ["HAM", "SAFE", "LOW"]):
-                    norm_vote = "LOW-RISK"
-                else:
-                    norm_vote = "UNKNOWN"
+        deadline = start_time + max(0.2, float(self.timeout_per_agent_seconds))
+        hedge_delay = max(0.05, float(self.hedge_delay_seconds))
+        remaining_candidates = list(dispatch_plan)
+        pending: Dict[asyncio.Task, Tuple[str, str, float]] = {}
+        hedge_launched = False
 
-                return {
-                    "role_key": role_key,
-                    "role_id": role_id,
-                    "display_name": display_name,
-                    "model_used": model_candidate,
-                    "weight": weight,
-                    "vote": norm_vote,
-                    "scam_prob": float(parsed_result.get("scam_prob", 0.5)),
-                    "confidence": float(parsed_result.get("confidence", 0.85)),
-                    "risk_level": parsed_result.get("risk_level", "LOW"),
-                    "key_cues": parsed_result.get("key_cues", []),
-                    "analysis": parsed_result.get("analysis", "Phân tích hoàn tất."),
-                    "cited_chunk_ids": filter_cited_chunk_ids(parsed_result.get("cited_chunk_ids"), rag_evidence),
-                    "latency_ms": round(elapsed_ms, 2),
-                    "api_calls_count": api_calls_count,
-                    "status": "SUCCESS",
-                }
+        def _is_eligible(prov: str, mdl: str) -> bool:
+            if self.health_monitor.is_down(prov):
+                return False
+            if not self.circuit_breaker.is_available(f"provider:{prov}"):
+                return False
+            if not self.circuit_breaker.is_available(f"{prov}:{mdl}"):
+                return False
+            return True
 
-            except Exception as e:
-                last_error = str(e)
-                self.circuit_breaker.record_failure(model_candidate)
-                logger.warning(f"Agent {role_id} model {model_candidate} failed: {e}. Trying standby.")
+        def _pop_next_candidate(prefer_other_providers: Optional[Set[str]] = None) -> Optional[Tuple[str, str]]:
+            if prefer_other_providers:
+                for idx, (prov, mdl) in enumerate(remaining_candidates):
+                    if prov not in prefer_other_providers and _is_eligible(prov, mdl):
+                        return remaining_candidates.pop(idx)
+            while remaining_candidates:
+                prov, mdl = remaining_candidates.pop(0)
+                if _is_eligible(prov, mdl):
+                    return (prov, mdl)
+            return None
+
+        def _launch(candidate: Tuple[str, str]):
+            nonlocal api_calls_count
+            prov, mdl = candidate
+            api_calls_count += 1
+            caller = provider_callers[prov]
+            task = asyncio.create_task(caller(mdl, user_prompt, system_prompt))
+            pending[task] = (prov, mdl, time.perf_counter())
+
+        def _cancel_all_pending():
+            for t in list(pending.keys()):
+                if not t.done():
+                    t.cancel()
+            pending.clear()
+
+        first = _pop_next_candidate()
+        if first is not None:
+            _launch(first)
+
+        try:
+            while pending:
+                remaining_time = deadline - time.perf_counter()
+                if remaining_time <= 0:
+                    last_error = f"Agent timed out after {self.timeout_per_agent_seconds:.1f}s"
+                    _cancel_all_pending()
+                    break
+
+                # Wait up to hedge_delay on the first attempt before launching a parallel hedge
+                wait_slice = remaining_time
+                can_hedge = (not hedge_launched) and len(pending) == 1 and bool(remaining_candidates)
+                if can_hedge:
+                    wait_slice = min(remaining_time, hedge_delay)
+
+                done, _ = await asyncio.wait(
+                    set(pending.keys()),
+                    timeout=wait_slice,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if not done:
+                    if can_hedge and (deadline - time.perf_counter()) > 0.05:
+                        active_provs = {prov for prov, _, _ in pending.values()}
+                        hedge_cand = _pop_next_candidate(prefer_other_providers=active_provs)
+                        if hedge_cand is not None:
+                            hedge_launched = True
+                            logger.info(
+                                f"Agent {role_id} hedging after {hedge_delay:.1f}s -> launching {hedge_cand[0]}:{hedge_cand[1]}"
+                            )
+                            _launch(hedge_cand)
+                            continue
+                    # Overall agent deadline expired
+                    last_error = f"Agent timed out after {self.timeout_per_agent_seconds:.1f}s"
+                    _cancel_all_pending()
+                    break
+
+                for finished_task in done:
+                    prov, mdl, call_t0 = pending.pop(finished_task)
+                    pair_cb_key = f"{prov}:{mdl}"
+                    provider_cb_key = f"provider:{prov}"
+                    try:
+                        parsed_result = finished_task.result()
+                    except Exception as e:
+                        last_error = str(e)
+                        status_code = getattr(getattr(e, "response", None), "status_code", None)
+                        if status_code in (401, 402, 403):
+                            self.circuit_breaker.trip(provider_cb_key, reason=f"HTTP {status_code}")
+                            self.health_monitor.mark_down(prov, detail=f"HTTP {status_code}")
+                        self.circuit_breaker.record_failure(pair_cb_key)
+                        logger.warning(f"Agent {role_id} {pair_cb_key} failed: {e}. Trying standby.")
+                        continue
+
+                    # Winner! Cancel any other in-flight hedged call and return immediately.
+                    _cancel_all_pending()
+                    elapsed_ms = (time.perf_counter() - start_time) * 1000
+                    call_ms = (time.perf_counter() - call_t0) * 1000
+                    self.circuit_breaker.record_success(pair_cb_key)
+                    self.health_monitor.mark_up(prov, latency_ms=call_ms)
+
+                    raw_vote = str(parsed_result.get("vote", "LOW-RISK")).upper()
+                    if any(kw in raw_vote for kw in ["SCAM", "DANGER"]):
+                        norm_vote = "SCAM-RISK"
+                    elif any(kw in raw_vote for kw in ["HAM", "SAFE", "LOW"]):
+                        norm_vote = "LOW-RISK"
+                    else:
+                        norm_vote = "UNKNOWN"
+
+                    return {
+                        "role_key": role_key,
+                        "role_id": role_id,
+                        "display_name": display_name,
+                        "model_used": mdl,
+                        "provider_used": prov,
+                        "weight": weight,
+                        "vote": norm_vote,
+                        "scam_prob": float(parsed_result.get("scam_prob", 0.5)),
+                        "confidence": float(parsed_result.get("confidence", 0.85)),
+                        "risk_level": parsed_result.get("risk_level", "LOW"),
+                        "key_cues": parsed_result.get("key_cues", []),
+                        "analysis": parsed_result.get("analysis", "Phân tích hoàn tất."),
+                        "cited_chunk_ids": filter_cited_chunk_ids(parsed_result.get("cited_chunk_ids"), rag_evidence),
+                        "latency_ms": round(elapsed_ms, 2),
+                        "api_calls_count": api_calls_count,
+                        "status": "SUCCESS",
+                    }
+
+                # If all active tasks failed and time remains, start the next eligible candidate
+                if not pending and (deadline - time.perf_counter()) > 0.05:
+                    nxt = _pop_next_candidate()
+                    if nxt is not None:
+                        _launch(nxt)
+        finally:
+            _cancel_all_pending()
 
         # Graceful fallback if entire chain fails
         elapsed_ms = (time.perf_counter() - start_time) * 1000
@@ -533,27 +986,72 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         if sanitize_pii and hasattr(self, 'sanitizer'):
             sanitized_msg, pii_manifest = self.sanitizer.sanitize(message)
 
-        tasks = []
+        task_to_role: Dict[asyncio.Task, Tuple[str, Dict[str, Any]]] = {}
         roles_to_run = active_roles or self.active_roles or list(self.specialists.keys())
         all_specs = {**self.ablation_specialists, **self.specialists}
 
         for key in roles_to_run:
             if key in all_specs:
                 spec = all_specs[key]
-                tasks.append(asyncio.create_task(self._execute_agent(
+                task = asyncio.create_task(self._execute_agent(
                     key, spec, sanitized_msg, url_evidence=url_evidence, rag_evidence=rag_evidence,
-                )))
+                ))
+                task_to_role[task] = (key, spec)
 
         early_exit_enabled = self.config.get("council_metadata", {}).get("early_exit_enabled", True)
         early_exit_threshold = 3 if len(roles_to_run) == 3 else (4 if len(roles_to_run) >= 5 else len(roles_to_run))
         completed_results: List[Dict[str, Any]] = []
         early_exit_triggered = False
 
-        # Gather results with potential early exit
-        for coro in asyncio.as_completed(tasks):
-            res = await coro
-            completed_results.append(res)
-            
+        overall_deadline = start_overall + max(0.5, float(self.overall_timeout_seconds))
+        pending_tasks = set(task_to_role.keys())
+
+        while pending_tasks:
+            remaining_overall = overall_deadline - time.perf_counter()
+            if remaining_overall <= 0:
+                logger.warning(
+                    f"ForensicCouncil hit hard overall_timeout_seconds={self.overall_timeout_seconds:.1f}s "
+                    f"with {len(pending_tasks)} agent(s) still pending."
+                )
+                break
+
+            done, pending_tasks = await asyncio.wait(
+                pending_tasks,
+                timeout=remaining_overall,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                logger.warning(
+                    f"ForensicCouncil timed out at {self.overall_timeout_seconds:.1f}s "
+                    f"with {len(pending_tasks)} agent(s) still pending."
+                )
+                break
+
+            for finished in done:
+                role_key, spec = task_to_role[finished]
+                try:
+                    res = finished.result()
+                except Exception as exc:
+                    fallback_res = self._local_heuristic_agent_eval(role_key, sanitized_msg)
+                    res = {
+                        "role_key": role_key,
+                        "role_id": spec.get("role_id", role_key),
+                        "display_name": spec.get("display_name", role_key),
+                        "model_used": "local-rule-fallback",
+                        "weight": spec.get("weight", 1.0),
+                        "vote": fallback_res.get("vote", "LOW-RISK"),
+                        "scam_prob": fallback_res.get("scam_prob", 0.5),
+                        "confidence": fallback_res.get("confidence", 0.70),
+                        "risk_level": fallback_res.get("risk_level", "LOW"),
+                        "key_cues": fallback_res.get("key_cues", []),
+                        "analysis": f"Fallback nội bộ do lỗi thực thi ({exc}).",
+                        "latency_ms": round((time.perf_counter() - start_overall) * 1000, 2),
+                        "api_calls_count": 0,
+                        "status": "DEGRADED_FALLBACK",
+                        "cited_chunk_ids": [],
+                    }
+                completed_results.append(res)
+
             # Check for Early-Exit Fast Path (only when all completed agents are live SUCCESS, never DEGRADED_FALLBACK)
             if early_exit_enabled and len(completed_results) >= early_exit_threshold:
                 all_live = all(r.get("status") == "SUCCESS" for r in completed_results)
@@ -567,11 +1065,31 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                     )
                     break
 
-        # Await remaining tasks in background if early exit to avoid unhandled exceptions
-        if early_exit_triggered:
-            for t in tasks:
+        # Cancel any unfinished tasks (due to early exit or hard overall timeout)
+        if pending_tasks:
+            for t in pending_tasks:
                 if not t.done():
                     t.cancel()
+                if not early_exit_triggered:
+                    role_key, spec = task_to_role[t]
+                    fallback_res = self._local_heuristic_agent_eval(role_key, sanitized_msg)
+                    completed_results.append({
+                        "role_key": role_key,
+                        "role_id": spec.get("role_id", role_key),
+                        "display_name": spec.get("display_name", role_key),
+                        "model_used": "local-rule-fallback",
+                        "weight": spec.get("weight", 1.0),
+                        "vote": fallback_res.get("vote", "LOW-RISK"),
+                        "scam_prob": fallback_res.get("scam_prob", 0.5),
+                        "confidence": fallback_res.get("confidence", 0.70),
+                        "risk_level": fallback_res.get("risk_level", "LOW"),
+                        "key_cues": fallback_res.get("key_cues", []),
+                        "analysis": f"Fallback nội bộ do vượt quá giới hạn thời gian hội đồng ({self.overall_timeout_seconds:.1f}s).",
+                        "latency_ms": round((time.perf_counter() - start_overall) * 1000, 2),
+                        "api_calls_count": 0,
+                        "status": "DEGRADED_FALLBACK",
+                        "cited_chunk_ids": [],
+                    })
 
         result = self._compute_consensus(completed_results, start_overall, early_exit_triggered, message=message)
         result["cited_chunk_ids"] = sorted({
