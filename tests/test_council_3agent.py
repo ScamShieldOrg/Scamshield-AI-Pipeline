@@ -336,10 +336,10 @@ def test_background_health_probe_0_token_and_skips_down_provider():
     council.gemini_api_key = "gem-test-key"
     council.openai_api_key = "vibi-test-key"
 
-    assert council.timeout_per_agent_seconds == 6.0
-    assert council.overall_timeout_seconds == 10.0
-    assert council.overall_timeout_seconds <= 12.0
-    assert council.hedge_delay_seconds == 2.5
+    assert council.timeout_per_agent_seconds == 15.0
+    assert council.overall_timeout_seconds == 22.0
+    assert council.overall_timeout_seconds <= 30.0
+    assert council.hedge_delay_seconds == 4.0
 
     def fake_get(url, **kwargs):
         resp = MagicMock()
