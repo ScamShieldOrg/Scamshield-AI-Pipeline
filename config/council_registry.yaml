@@ -19,9 +19,9 @@ council_metadata:
 execution_policy:
   async_parallel: true
   max_parallel_workers: 3
-  timeout_per_agent_seconds: 6.0
-  overall_timeout_seconds: 10.0
-  hedge_delay_seconds: 2.5
+  timeout_per_agent_seconds: 15.0
+  overall_timeout_seconds: 22.0
+  hedge_delay_seconds: 4.0
   health_probe_interval_seconds: 60.0
   health_probe_timeout_seconds: 3.0
   temperature_default: 0.1
