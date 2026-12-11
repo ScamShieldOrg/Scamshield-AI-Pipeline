@@ -107,3 +107,38 @@ def test_analyze_recording_benign_call_avoids_tier1_sms_false_positive(monkeypat
     body = resp.json()
     assert body["verdict"] == "LOW_RISK"
     assert body["evidence"] == []
+
+
+def test_analyze_recording_preserves_ab_dialogue_and_strips_labels_for_classifier(monkeypatch):
+    dialogue = (
+        "A: Alo, anh có phải chủ tài khoản không? Tôi là cán bộ công an điều tra.\n"
+        "B: Có chuyện gì vậy anh?\n"
+        "A: Yêu cầu anh chuyển khoản xác minh và đọc mã OTP ngay."
+    )
+    stub_router = StubRouter(
+        {
+            "final_label": "SCAM-RISK",
+            "final_confidence": 0.96,
+            "escalated": True,
+            "explanation": "Giả danh công an yêu cầu chuyển khoản và đọc OTP.",
+            "scam_type": "Giả mạo công an",
+            "routing_path": "TIER2_COUNCIL",
+        }
+    )
+    monkeypatch.setattr(gateway, "get_transcriber", lambda: StubTranscriber(dialogue))
+    monkeypatch.setattr(gateway, "get_router", lambda: stub_router)
+
+    client = TestClient(gateway.app)
+    resp = client.post(
+        "/api/voice/analyze-recording",
+        content=b"FAKE_M4A_BYTES",
+        headers={"X-Filename": "ab_call.m4a", "X-Call-Number": "0947979716", "X-Duration-Sec": "19"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["transcript"] == dialogue
+    assert "A:" not in stub_router.last_message
+    assert "B:" not in stub_router.last_message
+    assert body["verdict"] == "SCAM_RISK"
+    assert "công an" in body["evidence"]
+    assert "mã otp" in body["evidence"]

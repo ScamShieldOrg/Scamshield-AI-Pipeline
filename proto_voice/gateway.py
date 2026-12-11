@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 import time
 from typing import Any, Dict, List, Optional
@@ -66,6 +67,18 @@ def health() -> Dict[str, Any]:
         "stt_ready": bool(transcriber.gemini_api_key or transcriber.openai_api_key),
         "engine": "LocalPhoBERTClassifier (ViSoBERT ONNX INT8) + TwoTierRouter",
     }
+
+
+_SPEAKER_PREFIX_RE = re.compile(r"(?m)^\s*(?:Người\s+)?[AB]\s*:\s*")
+
+
+def _strip_speaker_labels(transcript: str) -> str:
+    cleaned_lines = [
+        _SPEAKER_PREFIX_RE.sub("", line).strip()
+        for line in transcript.splitlines()
+        if line.strip()
+    ]
+    return "\n".join(line for line in cleaned_lines if line)
 
 
 def _map_router_verdict(router_result: Dict[str, Any], transcript: str) -> Dict[str, Any]:
@@ -159,11 +172,12 @@ async def analyze_recording(request: Request) -> Dict[str, Any]:
 
     t_ai = time.perf_counter()
     router = get_router()
+    classifier_text = _strip_speaker_labels(transcript) or transcript
     try:
-        router_result = router.classify(transcript, force_tier2=force_tier2, check_type="SMS")
+        router_result = router.classify(classifier_text, force_tier2=force_tier2, check_type="SMS")
     except Exception as exc:
         # Graceful degradation to Tier-1 local ViSoBERT if Tier-2 fails
-        t1 = get_tier1().predict(transcript)
+        t1 = get_tier1().predict(classifier_text)
         router_result = {
             "final_label": t1.get("label", "UNKNOWN"),
             "final_confidence": t1.get("confidence", 0.5),

@@ -44,8 +44,11 @@ DEFAULT_GEMINI_STT_MODELS: Sequence[str] = (
 
 TRANSCRIBE_PROMPT = (
     "Chuyển chính xác toàn bộ lời nói trong đoạn ghi âm cuộc gọi này thành văn bản tiếng Việt có dấu. "
-    "Nếu nghe rõ hai người nói, tách dòng theo từng lượt nói. "
-    "Không giải thích, không nhận xét, không thêm tiêu đề hay markdown. "
+    "Trình bày hội thoại theo từng lượt nói với định dạng chính xác ở đầu mỗi dòng là 'A: ...' và 'B: ...', "
+    "trong đó A là người nói trước và B là người đối thoại còn lại. "
+    "Mỗi lượt nói viết trên một dòng riêng. "
+    "Nếu đoạn ghi âm chỉ nghe rõ một người nói thì chỉ dùng nhãn 'A:', tuyệt đối không tự bịa lời của 'B:'. "
+    "Không giải thích, không nhận xét, không thêm tiêu đề, dấu ngoặc kép bao ngoài hay markdown. "
     "Nếu đoạn ghi âm hoàn toàn im lặng hoặc không có lời nói rõ ràng, trả về đúng chuỗi rỗng."
 )
 
@@ -172,7 +175,10 @@ class AudioTranscriber:
         if not candidates:
             return ""
         parts = candidates[0].get("content", {}).get("parts") or []
-        text = " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
+        text = "\n".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
+        if text.startswith("```"):
+            lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
+            text = "\n".join(lines).strip()
         return text
 
     def _transcribe_openai(self, audio_bytes: bytes, mime_type: str, filename: str) -> str:
