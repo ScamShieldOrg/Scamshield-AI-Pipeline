@@ -692,3 +692,127 @@ def test_end_to_end_scan_council_unknown_and_zero_extra_llm_calls(monkeypatch):
         ("trong 24h", "warning"),
     ]
 
+
+def test_max_items_retains_highest_priority_spans_before_reading_order_sort():
+    msg = (
+        "Cảnh báo khẩn cấp, vui lòng xử lý gấp để bảo mật hồ sơ, "
+        "xác nhận mã OTP và gửi ảnh CCCD ngay lập tức."
+    )
+    specialists = [
+        {
+            "role_id": "ROLE_CYBER_BANK",
+            "sensitive_phrases": [
+                {"phrase": "Cảnh báo khẩn cấp", "category": "urgency", "reason": "Tạo áp lực."},
+                {"phrase": "xử lý gấp", "category": "urgency", "reason": "Thúc ép."},
+                {"phrase": "bảo mật hồ sơ", "category": "manipulation", "reason": "Cô lập nạn nhân."},
+                {"phrase": "mã OTP", "category": "credential", "reason": "Thông tin xác thực."},
+                {"phrase": "CCCD", "category": "credential", "reason": "Giấy tờ định danh."},
+                {"phrase": "ngay lập tức", "category": "urgency", "reason": "Áp lực thời gian."},
+            ],
+        }
+    ]
+
+    highlights = extract_verified_sensitive_highlights(
+        msg,
+        specialists,
+        final_label="SCAM-RISK",
+        max_items=3,
+    )
+
+    assert len(highlights) == 3
+    phrases = [h["phrase"] for h in highlights]
+    assert "mã OTP" in phrases
+    assert "CCCD" in phrases
+    assert phrases == sorted(phrases, key=lambda p: msg.index(p))
+
+
+def test_verbatim_matching_handles_nfd_unicode_and_multi_whitespace():
+    import unicodedata
+
+    nfd_msg = unicodedata.normalize(
+        "NFD",
+        "Vui lòng gửi  Mã   OTP\nvà chuyển   khoản ngay để mở khóa.",
+    )
+    specialists = [
+        {
+            "role_id": "ROLE_CYBER_BANK",
+            "sensitive_phrases": [
+                {"phrase": "mã otp", "category": "credential", "reason": "Không chia sẻ OTP."},
+                {"phrase": "chuyển khoản", "category": "financial", "reason": "Không chuyển tiền."},
+            ],
+        }
+    ]
+
+    highlights = extract_verified_sensitive_highlights(
+        nfd_msg,
+        specialists,
+        final_label="SCAM-RISK",
+    )
+
+    assert len(highlights) == 2
+    assert highlights[0]["phrase"] == unicodedata.normalize("NFD", "Mã   OTP")
+    assert highlights[0]["phrase"] in nfd_msg
+    assert highlights[1]["phrase"] == unicodedata.normalize("NFD", "chuyển   khoản")
+    assert highlights[1]["phrase"] in nfd_msg
+
+
+def test_api_scan_cache_hit_projects_evidence_and_highlights_across_spacing_and_nfd(monkeypatch):
+    import unicodedata
+
+    monkeypatch.setenv("AI_SERVICE_TOKEN", "test-service-token")
+    monkeypatch.setattr(api, "save_scan", lambda *args, **kwargs: None)
+
+    cached_result = {
+        "final_label": "SCAM-RISK",
+        "risk_level": "CRITICAL",
+        "confidence": 0.96,
+        "scam_type": "Giả mạo ngân hàng",
+        "explanation": "Yêu cầu gửi mã OTP bất thường.",
+        "tier_executed": 2,
+        "routing_path": "TIER_2_FORENSIC_COUNCIL",
+        "escalated": True,
+        "tier1_telemetry": {"matched_cues": []},
+        "tier2_telemetry": {
+            "consensus_ratio": "3/3",
+            "model_used": "ForensicCouncil-v2.0",
+            "early_exit": False,
+            "defender_intervened": False,
+            "specialist_votes": {},
+        },
+        "council_deliberation": {
+            "final_synthesis": "Yêu cầu cung cấp OTP.",
+            "consensus_ratio": "3/3",
+            "sensitive_highlights": [
+                {
+                    "phrase": "MÃ OTP",
+                    "category": "credential",
+                    "severity": "danger",
+                    "reason": "Không cung cấp mã OTP.",
+                    "source_role": "ROLE_CYBER_BANK",
+                }
+            ],
+        },
+    }
+
+    router = MagicMock()
+    router.classify = MagicMock(return_value=cached_result)
+    monkeypatch.setattr(api, "router_instance", router)
+
+    client = TestClient(api.app, headers={"Authorization": "Bearer test-service-token"})
+    first_resp = client.post("/api/v1/scan", json={"content": "Gửi MÃ OTP ngay!", "check_type": "SMS"})
+    assert first_resp.status_code == 200, first_resp.text
+    assert router.classify.call_count == 1
+
+    spaced_nfd_msg = unicodedata.normalize("NFD", "gửi  mã   otp ngay!")
+    second_resp = client.post("/api/v1/scan", json={"content": spaced_nfd_msg, "check_type": "SMS"})
+    assert second_resp.status_code == 200, second_resp.text
+    assert router.classify.call_count == 1
+    data = second_resp.json()["data"]
+    expected_verbatim = unicodedata.normalize("NFD", "mã   otp")
+    assert data["verdict"]["evidence"] == [expected_verbatim]
+    projected_highlights = data["council_deliberation"]["sensitive_highlights"]
+    assert len(projected_highlights) == 1
+    assert projected_highlights[0]["phrase"] == expected_verbatim
+    assert projected_highlights[0]["phrase"] in spaced_nfd_msg
+
+
