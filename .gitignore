@@ -51,3 +51,6 @@ data/phishtank_online_valid.csv.gz
 *.db
 *.sqlite
 *.sqlite3
+
+# Local AVD mock audio samples & call prototype scratch (never commit)
+proto_voice/
