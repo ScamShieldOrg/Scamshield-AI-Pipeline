@@ -139,18 +139,27 @@ def test_overlap_priority_dedup_reading_order_and_max_items_cap():
         },
     ]
 
+    all_highlights = extract_verified_sensitive_highlights(
+        msg, specialists, final_label="SCAM-RISK", max_items=10
+    )
+    all_phrases = [h["phrase"] for h in all_highlights]
+    assert "mã OTP" in all_phrases
+    assert "cung cấp mã OTP" not in all_phrases
+    assert "Cảnh báo khẩn cấp" in all_phrases
+    assert "khẩn cấp" not in all_phrases
+
     highlights = extract_verified_sensitive_highlights(msg, specialists, final_label="SCAM-RISK")
     assert len(highlights) == 8
     phrases = [h["phrase"] for h in highlights]
     assert "mã OTP" in phrases
     assert "cung cấp mã OTP" not in phrases
-    assert "Cảnh báo khẩn cấp" in phrases
-    assert "khẩn cấp" not in phrases
+    assert "lệnh bắt" in phrases
+    assert "Cảnh báo khẩn cấp" not in phrases
     positions = [msg.index(p) for p in phrases]
     assert positions == sorted(positions)
 
     capped = extract_verified_sensitive_highlights(msg, specialists, final_label="SCAM-RISK", max_items=3)
-    assert len(capped) == 3
+    assert [h["phrase"] for h in capped] == ["mã OTP", "mật khẩu", "CCCD"]
 
 
 @pytest.mark.parametrize("label", ["LOW-RISK", "LOW_RISK", "SAFE", "HAM", " low-risk "])
@@ -497,7 +506,10 @@ def test_api_scan_evidence_and_cache_roundtrip_across_verdicts(monkeypatch):
     first_data = first.json()["data"]
     assert first_data["verdict"]["risk_level"] == "SCAM_RISK"
     assert first_data["verdict"]["evidence"] == ["Khóa tài khoản", "Mã OTP"]
-    assert len(first_data["council_deliberation"]["sensitive_highlights"]) == 3
+    assert [h["phrase"] for h in first_data["council_deliberation"]["sensitive_highlights"]] == [
+        "Khóa tài khoản",
+        "Mã OTP",
+    ]
     assert scam_router.classify.call_count == 1
 
     second = client.post("/api/v1/scan", json={"content": scam_msg, "check_type": "SMS"})
