@@ -139,8 +139,15 @@ def extract_deterministic_features(content: str, sender: Optional[str] = None) -
     phone_pattern = r"(?<!\d)(?:(?:\+84|0)[35789]\d{8}|(?:1800|1900)\d{4,6})(?!\d)"
     detected_phones = list(dict.fromkeys([p.strip() for p in re.findall(phone_pattern, content or "")]))
 
-    has_otp = bool(re.search(r"\b\d{6}\b", content or "") and re.search(r"(otp|ma\s+xac\s+thuc|code)", content or "", re.IGNORECASE))
-    otp_pattern_match = "Chuỗi 6 chữ số hợp chuẩn mã xác thực" if has_otp else "Không phát hiện mã OTP"
+    has_otp = bool(
+        re.search(r"(?<!\d)\d{4,8}(?!\d)", content or "")
+        and re.search(
+            r"(otp|mã\s+xác\s+(?:minh|thực|nhận)|ma\s+xac\s+(?:minh|thuc|nhan)|verification\s+code|security\s+code|passcode|\bcode\b)",
+            content or "",
+            re.IGNORECASE,
+        )
+    )
+    otp_pattern_match = "Chuỗi 4-8 chữ số hợp chuẩn mã xác thực" if has_otp else "Không phát hiện mã OTP"
 
     sender_clean = (sender or "").strip().upper()
     is_registered = sender_clean in REGISTERED_BRANDNAMES
@@ -207,7 +214,86 @@ def should_escalate_tier1_guardrail(content: str, url_threat_match: bool = False
     if not urls and re.search(r"^\s*<#>.*\b\d{4,8}\b.*[A-Za-z0-9+/=]{11}\s*$", content, re.DOTALL):
         return "GUARDRAIL_ANDROID_SMS_RETRIEVER_OTP"
 
-    # 2. Public-safety / counter-scam advisory without non-whitelisted URLs or personal extortion
+    # 2. Plain verification / OTP message without URLs, phone numbers, or harvesting/extortion cues
+    phones = feat["phone_analysis"]["detected_phones"]
+    otp_context_markers = (
+        "otp",
+        "mã xác minh",
+        "ma xac minh",
+        "mã xác thực",
+        "ma xac thuc",
+        "mã xác nhận",
+        "ma xac nhan",
+        "verification code",
+        "security code",
+        "passcode",
+    )
+    otp_safety_or_expiry_markers = (
+        "không chia sẻ",
+        "khong chia se",
+        "đừng bao giờ chia sẻ",
+        "dung bao gio chia se",
+        "đừng chia sẻ",
+        "dung chia se",
+        "không cung cấp",
+        "khong cung cap",
+        "tuyệt đối không",
+        "tuyet doi khong",
+        "hết hạn",
+        "het han",
+        "hiệu lực",
+        "hieu luc",
+        "sử dụng một lần",
+        "su dung mot lan",
+        "do not share",
+        "never share",
+        "expires in",
+        "one-time",
+    )
+    otp_harvest_or_extortion_markers = (
+        "đọc mã",
+        "doc ma",
+        "gửi lại mã",
+        "gui lai ma",
+        "nhắn lại mã",
+        "nhan lai ma",
+        "nhập mã",
+        "nhap ma",
+        "cho nhân viên",
+        "cho nhan vien",
+        "nhân viên cskh",
+        "nhan vien cskh",
+        "tổng đài viên",
+        "tong dai vien",
+        "shipper",
+        "hủy giao dịch",
+        "huy giao dich",
+        "chuyển tiền",
+        "chuyen tien",
+        "chuyển khoản",
+        "chuyen khoan",
+        "hoàn lại",
+        "hoan lai",
+        "gọi ngay",
+        "goi ngay",
+        "khởi tố",
+        "khoi to",
+        "lệnh bắt",
+        "lenh bat",
+        "đóng băng",
+        "dong bang",
+    )
+    if (
+        not urls
+        and not phones
+        and re.search(r"(?<!\d)\d{4,8}(?!\d)", content)
+        and any(m in text_l for m in otp_context_markers)
+        and any(m in text_l for m in otp_safety_or_expiry_markers)
+        and not any(m in text_l for m in otp_harvest_or_extortion_markers)
+    ):
+        return "GUARDRAIL_PLAIN_OTP"
+
+    # 3. Public-safety / counter-scam advisory without non-whitelisted URLs or personal extortion
     advisory_markers = (
         "[cảnh báo]",
         "cục an ninh mạng",
