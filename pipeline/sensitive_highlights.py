@@ -271,14 +271,70 @@ def _normalize_reason(raw_reason: Any, severity: str, category: str) -> str:
     return cleaned
 
 
-def _find_verbatim_match(original_message: str, phrase: str) -> Optional[re.Match[str]]:
-    match = re.search(re.escape(phrase), original_message, re.IGNORECASE)
+def _build_whitespace_tolerant_pattern(phrase: str) -> Optional[str]:
+    tokens = [token for token in re.split(r"\s+", phrase.strip()) if token]
+    if not tokens:
+        return None
+    return r"\s+".join(re.escape(token) for token in tokens)
+
+
+def _project_nfc_with_offsets(text: str) -> Tuple[str, List[Tuple[int, int]]]:
+    nfc_chars: List[str] = []
+    offsets: List[Tuple[int, int]] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        start = idx
+        idx += 1
+        while idx < length and unicodedata.combining(text[idx]) != 0:
+            idx += 1
+        cluster = unicodedata.normalize("NFC", text[start:idx])
+        for ch in cluster:
+            nfc_chars.append(ch)
+            offsets.append((start, idx))
+    return "".join(nfc_chars), offsets
+
+
+def find_verbatim_span(original_message: str, phrase: str) -> Optional[Tuple[int, int]]:
+    if not isinstance(original_message, str) or not isinstance(phrase, str):
+        return None
+    pattern = _build_whitespace_tolerant_pattern(phrase)
+    if pattern is None:
+        return None
+    match = re.search(pattern, original_message, re.IGNORECASE)
     if match is not None:
-        return match
-    nfc_phrase = unicodedata.normalize("NFC", phrase)
-    if nfc_phrase != phrase:
-        return re.search(re.escape(nfc_phrase), original_message, re.IGNORECASE)
-    return None
+        return (match.start(), match.end())
+
+    nfc_pattern = _build_whitespace_tolerant_pattern(unicodedata.normalize("NFC", phrase))
+    if nfc_pattern is None:
+        return None
+    nfc_text, offsets = _project_nfc_with_offsets(original_message)
+    nfc_match = re.search(nfc_pattern, nfc_text, re.IGNORECASE)
+    if nfc_match is None or nfc_match.end() <= nfc_match.start():
+        return None
+    return (offsets[nfc_match.start()][0], offsets[nfc_match.end() - 1][1])
+
+
+def project_highlights_to_message(
+    original_message: str,
+    highlights: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    if not isinstance(original_message, str) or not isinstance(highlights, Sequence) or isinstance(highlights, (str, bytes)):
+        return []
+    projected: List[Dict[str, Any]] = []
+    for item in highlights:
+        if not isinstance(item, dict):
+            continue
+        raw_phrase = item.get("phrase")
+        if not isinstance(raw_phrase, str) or not raw_phrase.strip():
+            continue
+        span = find_verbatim_span(original_message, raw_phrase)
+        if span is None:
+            continue
+        updated = dict(item)
+        updated["phrase"] = original_message[span[0] : span[1]]
+        projected.append(updated)
+    return projected
 
 
 def _build_verified_candidate(
@@ -297,11 +353,11 @@ def _build_verified_candidate(
     if "redacted" in phrase.lower() or PLACEHOLDER_RE.search(phrase):
         return None
 
-    match = _find_verbatim_match(original_message, phrase)
-    if match is None:
+    span = find_verbatim_span(original_message, phrase)
+    if span is None:
         return None
 
-    verbatim = original_message[match.start() : match.end()]
+    verbatim = original_message[span[0] : span[1]]
     category = normalize_category(raw_category)
     severity = resolve_severity(final_label, category)
     reason = _normalize_reason(raw_reason, severity, category)
@@ -312,7 +368,7 @@ def _build_verified_candidate(
         "reason": reason,
         "source_role": source_role,
     }
-    return (match.start(), match.end(), CATEGORY_PRIORITY[category], highlight)
+    return (span[0], span[1], CATEGORY_PRIORITY[category], highlight)
 
 
 def extract_verified_sensitive_highlights(
@@ -382,6 +438,8 @@ def extract_verified_sensitive_highlights(
     accepted: List[Tuple[int, int, SensitiveHighlight]] = []
     seen_phrases: Set[str] = set()
     for start, end, _priority, highlight in candidates:
+        if len(accepted) >= max_items:
+            break
         phrase_key = highlight["phrase"].casefold()
         if phrase_key in seen_phrases:
             continue
@@ -391,7 +449,7 @@ def extract_verified_sensitive_highlights(
         accepted.append((start, end, highlight))
 
     accepted.sort(key=lambda item: (item[0], -(item[1] - item[0])))
-    return [dict(highlight) for _, _, highlight in accepted[:max_items]]
+    return [dict(highlight) for _, _, highlight in accepted]
 
 
 def recalibrate_highlights_severity(

@@ -35,6 +35,7 @@ load_dotenv(os.path.join(ROOT_DIR, ".env"))
 
 from pipeline.two_tier_router import TwoTierRouter
 from pipeline.deterministic_features import extract_deterministic_features
+from pipeline.sensitive_highlights import project_highlights_to_message
 from pipeline.verdict_contract import normalize_verdict
 from pipeline.tier2_cache import Tier2CacheManager
 from api.visobert_app import router as visobert_router
@@ -470,6 +471,15 @@ def scan_message(req: ScanRequest):
     else:
         decided_by = "TIER1"
 
+    council_deliberation = raw_res.get("council_deliberation")
+    projected_highlights: List[Dict[str, Any]] = []
+    if isinstance(council_deliberation, dict):
+        raw_highlights = council_deliberation.get("sensitive_highlights")
+        if isinstance(raw_highlights, list):
+            projected_highlights = project_highlights_to_message(content_to_scan, raw_highlights)
+            council_deliberation = dict(council_deliberation)
+            council_deliberation["sensitive_highlights"] = projected_highlights
+
     # GĐ1: Trích xuất bằng chứng văn bản (evidence) có thật trong input
     evidence: List[str] = []
     seen_evidence = set()
@@ -481,24 +491,16 @@ def scan_message(req: ScanRequest):
                 evidence.append(cue)
                 seen_evidence.add(cue.casefold())
     if risk_level != "LOW_RISK":
-        highlights = (raw_res.get("council_deliberation") or {}).get("sensitive_highlights", [])
-        if isinstance(highlights, list):
-            for item in highlights:
-                if not isinstance(item, dict):
-                    continue
-                if str(item.get("severity", "")).strip().lower() == "info":
-                    continue
-                phrase = item.get("phrase")
-                if not isinstance(phrase, str) or not phrase.strip():
-                    continue
-                match = re.search(re.escape(phrase.strip()), content_to_scan, re.IGNORECASE)
-                if match is None:
-                    continue
-                verbatim = content_to_scan[match.start() : match.end()]
-                key = verbatim.casefold()
-                if key not in seen_evidence:
-                    evidence.append(verbatim)
-                    seen_evidence.add(key)
+        for item in projected_highlights:
+            if str(item.get("severity", "")).strip().lower() == "info":
+                continue
+            verbatim = item.get("phrase")
+            if not isinstance(verbatim, str) or not verbatim:
+                continue
+            key = verbatim.casefold()
+            if key not in seen_evidence:
+                evidence.append(verbatim)
+                seen_evidence.add(key)
 
     # GĐ1: Phân loại nội dung riêng (content_class)
     content_class = None
@@ -583,7 +585,7 @@ def scan_message(req: ScanRequest):
         radar_metrics=radar,
         council_breakdown=council_breakdown,
         actionable_recommendations=recommendations,
-        council_deliberation=raw_res.get("council_deliberation"),
+        council_deliberation=council_deliberation,
         deterministic_features=deterministic_features,
         telemetry=telemetry_payload,
     )
