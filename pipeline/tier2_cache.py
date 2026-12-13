@@ -104,7 +104,7 @@ def compute_exact_hash(
 
 
 DEFAULT_MODEL_VERSION = "ForensicCouncil-v2.0"
-DEFAULT_PROMPT_VERSION = "v1"
+DEFAULT_PROMPT_VERSION = "v2"
 DEFAULT_POLICY_VERSION = "v2"
 
 

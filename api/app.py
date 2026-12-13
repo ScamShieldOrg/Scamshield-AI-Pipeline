@@ -471,12 +471,34 @@ def scan_message(req: ScanRequest):
         decided_by = "TIER1"
 
     # GĐ1: Trích xuất bằng chứng văn bản (evidence) có thật trong input
-    evidence = []
+    evidence: List[str] = []
+    seen_evidence = set()
+    content_lower = content_to_scan.lower()
     matched_cues = (raw_res.get("tier1_telemetry") or {}).get("matched_cues", [])
     if isinstance(matched_cues, list):
         for cue in matched_cues:
-            if isinstance(cue, str) and cue.lower() in content_to_scan.lower() and cue not in evidence:
+            if isinstance(cue, str) and cue.lower() in content_lower and cue.casefold() not in seen_evidence:
                 evidence.append(cue)
+                seen_evidence.add(cue.casefold())
+    if risk_level != "LOW_RISK":
+        highlights = (raw_res.get("council_deliberation") or {}).get("sensitive_highlights", [])
+        if isinstance(highlights, list):
+            for item in highlights:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("severity", "")).strip().lower() == "info":
+                    continue
+                phrase = item.get("phrase")
+                if not isinstance(phrase, str) or not phrase.strip():
+                    continue
+                match = re.search(re.escape(phrase.strip()), content_to_scan, re.IGNORECASE)
+                if match is None:
+                    continue
+                verbatim = content_to_scan[match.start() : match.end()]
+                key = verbatim.casefold()
+                if key not in seen_evidence:
+                    evidence.append(verbatim)
+                    seen_evidence.add(key)
 
     # GĐ1: Phân loại nội dung riêng (content_class)
     content_class = None
