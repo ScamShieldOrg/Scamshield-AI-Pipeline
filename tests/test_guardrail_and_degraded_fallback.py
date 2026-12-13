@@ -3,7 +3,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 
 from api.app import app
-from pipeline.deterministic_features import should_escalate_tier1_guardrail
+from pipeline.deterministic_features import (
+    extract_deterministic_features,
+    should_escalate_tier1_guardrail,
+)
 from pipeline.forensic_council import ForensicCouncil
 
 
@@ -27,6 +30,47 @@ def test_guardrail_android_otp_and_spoof_rejection():
 
     spoof_otp = "<#> Ma OTP cua ban la 6598. Huy tai https://evil.top/otp Oye0OKTj+Xw"
     assert should_escalate_tier1_guardrail(spoof_otp) is None
+
+
+def test_guardrail_plain_otp_and_spoof_rejection():
+    plain_otp = (
+        "Mã xác minh\n\n"
+        "Mã này sẽ hết hạn sau 10 phút và chỉ có thể được sử dụng một lần. "
+        "Đừng bao giờ chia sẻ mã này với bất kỳ ai.\n\n"
+        "128253"
+    )
+    assert should_escalate_tier1_guardrail(plain_otp) == "GUARDRAIL_PLAIN_OTP"
+    assert extract_deterministic_features(plain_otp)["otp_structure"]["has_otp_pattern"] is True
+
+    wrapped_otp = (
+        "<#>Mã xác minh Mã này sẽ hết hạn sau 10 phút và chỉ có thể được sử dụng một lần. "
+        "Đừng bao giờ chia sẻ mã này với bất kỳ ai. 128253<#>"
+    )
+    assert should_escalate_tier1_guardrail(wrapped_otp) == "GUARDRAIL_PLAIN_OTP"
+
+    spoof_url = (
+        "Mã xác minh 128253. Mã này sẽ hết hạn sau 10 phút. "
+        "Đừng chia sẻ mã này, xác nhận tại https://evil.top/verify"
+    )
+    assert should_escalate_tier1_guardrail(spoof_url) is None
+
+    spoof_phone = (
+        "Mã xác minh 128253 sẽ hết hạn sau 10 phút. "
+        "Đừng chia sẻ mã này, gọi 0912345678 để hỗ trợ."
+    )
+    assert should_escalate_tier1_guardrail(spoof_phone) is None
+
+    spoof_harvest = (
+        "Mã xác minh 128253 sẽ hết hạn sau 10 phút. "
+        "Đọc mã này cho nhân viên CSKH để hoàn tất nâng cấp bảo mật."
+    )
+    assert should_escalate_tier1_guardrail(spoof_harvest) is None
+
+    spoof_transfer = (
+        "Mã xác minh 128253. Đừng chia sẻ mã này với bất kỳ ai, "
+        "vui lòng chuyển tiền vào tài khoản chỉ định."
+    )
+    assert should_escalate_tier1_guardrail(spoof_transfer) is None
 
 
 def test_degraded_fallback_blocks_early_exit_and_forces_unknown():
