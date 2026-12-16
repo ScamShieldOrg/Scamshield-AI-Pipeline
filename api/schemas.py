@@ -92,3 +92,28 @@ class HealthResponse(BaseModel):
     tier1_ready: bool
     tier2_ready: bool
     database_ready: bool
+
+
+class RagIngestRequest(BaseModel):
+    """PII-masked community scam scenario document sent by Core for pgvector indexing."""
+    document_id: str = Field(..., min_length=1, max_length=120)
+    source: str = Field("community", max_length=100)
+    source_url: Optional[str] = Field(None, max_length=1000)
+    category_code: Optional[str] = Field(None, max_length=64)
+    indicator_type: Optional[str] = Field(None, max_length=32)
+    risk_score: int = Field(0, ge=0, le=100)
+    reported_at: Optional[str] = Field(None, max_length=64)
+    masked_text: str = Field(..., min_length=5, max_length=50000)
+
+    @field_validator("masked_text")
+    @classmethod
+    def nonblank_masked_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("masked_text must not be blank")
+        return value.strip()
+
+
+class RagIngestResponse(BaseModel):
+    status: Literal["success", "error"]
+    data: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
