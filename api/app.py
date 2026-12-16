@@ -51,6 +51,8 @@ from api.schemas import (
     CouncilBreakdown,
     AgentFinding,
     HealthResponse,
+    RagIngestRequest,
+    RagIngestResponse,
 )
 
 # Logging configuration
@@ -76,6 +78,7 @@ PROTECTED_PATHS = frozenset({
     "/api/v1/scan/raw",
     "/api/v1/visobert/predict",
     "/api/v1/rag/refresh",
+    "/api/v1/rag/ingest",
 })
 
 
@@ -630,6 +633,48 @@ def refresh_rag_sources():
         raise HTTPException(status_code=503, detail="RAG ingestor is not enabled or unavailable")
     counts = ingestor.refresh()
     return {"status": "ok", "counts": counts}
+
+
+@app.post("/api/v1/rag/ingest", response_model=RagIngestResponse)
+def ingest_community_rag_document(req: RagIngestRequest):
+    """Ingest a PII-masked community scam scenario from Core into pgvector (rag_documents + rag_chunks)."""
+    if not getattr(app.state, "rag_ingestor", None):
+        startup_event()
+
+    ingestor = getattr(app.state, "rag_ingestor", None)
+    if ingestor is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="RAG ingestor is unavailable (check RAG_ENABLED and pgvector database)",
+        )
+
+    title = f"[{req.category_code or 'COMMUNITY'}] {req.source} ({req.indicator_type or 'SIGNAL'})"
+    case_label = "SCAM" if req.risk_score >= 50 else None
+    try:
+        ingestor._ingest_document(
+            source_key=req.document_id,
+            title=title[:500],
+            text=req.masked_text,
+            source_type="COMMUNITY_SIGNAL",
+            source_url=req.source_url,
+            case_label=case_label,
+        )
+    except Exception as exc:
+        logger.error("RAG ingest failed for %s: %s", req.document_id, exc, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Failed to index document into pgvector: {type(exc).__name__}",
+        ) from exc
+
+    return RagIngestResponse(
+        status="success",
+        data={
+            "document_id": req.document_id,
+            "ingested": True,
+            "source_type": "COMMUNITY_SIGNAL",
+        },
+        error=None,
+    )
 
 
 if __name__ == "__main__":
