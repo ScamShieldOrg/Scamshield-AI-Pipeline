@@ -467,7 +467,13 @@ class ForensicCouncil:
 
         def _sync_post():
             resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except requests.HTTPError as exc:
+                detail = (getattr(resp, "text", "") or "").strip()[:300]
+                if detail:
+                    raise requests.HTTPError(f"{exc} | {detail}", response=resp) from exc
+                raise
             return resp.json()
 
         data = await loop.run_in_executor(None, _sync_post)
@@ -509,7 +515,13 @@ class ForensicCouncil:
 
         def _sync_post():
             resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except requests.HTTPError as exc:
+                detail = (getattr(resp, "text", "") or "").strip()[:300]
+                if detail:
+                    raise requests.HTTPError(f"{exc} | {detail}", response=resp) from exc
+                raise
             return resp.json()
 
         data = await loop.run_in_executor(None, _sync_post)
@@ -535,13 +547,13 @@ class ForensicCouncil:
             or self.groq_api_key
         )
 
-    def _build_dispatch_plan(self, chain: List[str]) -> List[Tuple[str, str]]:
+    def _build_dispatch_plan(self, chain: List[str], *, ignore_health: bool = False) -> List[Tuple[str, str]]:
         """Build ordered (provider, model) dispatch plan respecting provider_priority, health, and model order."""
         plan: List[Tuple[str, str]] = []
         for raw_provider in self.provider_priority:
             provider = str(raw_provider).strip().lower()
             canonical_provider = "shopaikey" if provider in ("shopaikey", "vibi") else provider
-            if self.health_monitor.is_down(canonical_provider):
+            if not ignore_health and self.health_monitor.is_down(canonical_provider):
                 logger.info(f"Skipping provider '{canonical_provider}' (health probe marked DOWN).")
                 continue
             if canonical_provider == "openrouter" and self.openrouter_api_key:
@@ -592,7 +604,13 @@ class ForensicCouncil:
 
         def _sync_post():
             resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
-            resp.raise_for_status()
+            try:
+                resp.raise_for_status()
+            except requests.HTTPError as exc:
+                detail = (getattr(resp, "text", "") or "").strip()[:300]
+                if detail:
+                    raise requests.HTTPError(f"{exc} | {detail}", response=resp) from exc
+                raise
             return resp.json()
 
         data = await loop.run_in_executor(None, _sync_post)
@@ -746,6 +764,12 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                 "status": "SUCCESS",
             }
 
+        fail_open_health = False
+        if not dispatch_plan and self._has_any_remote_key():
+            logger.warning("All configured providers marked DOWN by health probe; failing open to attempt live dispatch.")
+            dispatch_plan = self._build_dispatch_plan(chain, ignore_health=True)
+            fail_open_health = True
+
         if not dispatch_plan:
             last_error = "All configured providers marked DOWN by health probe"
 
@@ -756,7 +780,7 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         hedge_launched = False
 
         def _is_eligible(prov: str, mdl: str) -> bool:
-            if self.health_monitor.is_down(prov):
+            if not fail_open_health and self.health_monitor.is_down(prov):
                 return False
             if not self.circuit_breaker.is_available(f"provider:{prov}"):
                 return False
@@ -837,8 +861,18 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                         parsed_result = finished_task.result()
                     except Exception as e:
                         last_error = str(e)
-                        status_code = getattr(getattr(e, "response", None), "status_code", None)
-                        if status_code in (401, 402, 403):
+                        err_resp = getattr(e, "response", None)
+                        status_code = getattr(err_resp, "status_code", None)
+                        err_body = (getattr(err_resp, "text", "") or "").lower()
+                        is_geo_403 = status_code == 403 and (
+                            "not available in your region" in last_error.lower()
+                            or "geo restriction" in last_error.lower()
+                            or "not available in your region" in err_body
+                            or "geo restriction" in err_body
+                        )
+                        if is_geo_403:
+                            self.circuit_breaker.trip(pair_cb_key, reason="HTTP 403 geo-restriction")
+                        elif status_code in (401, 402, 403):
                             self.circuit_breaker.trip(provider_cb_key, reason=f"HTTP {status_code}")
                             self.health_monitor.mark_down(prov, detail=f"HTTP {status_code}")
                         self.circuit_breaker.record_failure(pair_cb_key)

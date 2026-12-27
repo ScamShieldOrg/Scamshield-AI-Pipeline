@@ -478,3 +478,95 @@ def test_openrouter_probe_detects_zero_account_credits_and_rejects_truncated_jso
         assert sent_payload["max_tokens"] == 2048
         assert sent_payload["response_format"] == {"type": "json_object"}
         assert sent_payload["reasoning"] == {"effort": "low"}
+
+
+def test_all_providers_marked_down_by_probe_fails_open_and_heals():
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = "gem-test-key"
+    council.openai_api_key = "vibi-test-key"
+
+    assert council.health_probe_timeout_seconds >= 6.0
+
+    for prov in ("openrouter", "gemini", "shopaikey"):
+        council.health_monitor.mark_down(prov, detail="ReadTimeout")
+
+    spec = council.specialists["cyber_financial_analyst"]
+
+    async def ok_openrouter(model, prompt, system_prompt):
+        return {
+            "vote": "LOW-RISK",
+            "scam_prob": 0.1,
+            "confidence": 0.9,
+            "risk_level": "LOW",
+            "key_cues": [],
+            "analysis": "Recovered after network switch",
+        }
+
+    with patch.object(council, "_call_openrouter_api", side_effect=ok_openrouter):
+        res = asyncio.run(council._execute_agent("cyber_financial_analyst", spec, "Your Discord code is 123456"))
+
+    assert res["status"] == "SUCCESS"
+    assert res["provider_used"] == "openrouter"
+    assert res["api_calls_count"] == 1
+    assert not council.health_monitor.is_down("openrouter")
+
+
+def test_openrouter_403_geo_restriction_only_trips_model_and_preserves_error_body():
+    import requests
+
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = ""
+    council.openai_api_key = ""
+
+    geo_body = (
+        '{"error":{"message":"This model is not available in your region.","code":403,'
+        '"metadata":{"failed_routing_step":"Gate Endpoints with Geo Restrictions"}}}'
+    )
+
+    with patch("requests.post") as mock_post:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 403
+        mock_resp.text = geo_body
+        mock_resp.raise_for_status.side_effect = requests.HTTPError(
+            "403 Client Error: Forbidden for url: https://openrouter.ai/api/v1/chat/completions",
+            response=mock_resp,
+        )
+        mock_post.return_value = mock_resp
+
+        with pytest.raises(requests.HTTPError, match="not available in your region"):
+            asyncio.run(council._call_openrouter_api("gpt-6.1-sol", "msg", "sys"))
+
+    spec = council.specialists["cyber_financial_analyst"]
+    called_models = []
+
+    async def geo_blocked_except_deepseek(model, prompt, system_prompt):
+        called_models.append(model)
+        if "deepseek" not in model:
+            err_resp = MagicMock()
+            err_resp.status_code = 403
+            err_resp.text = geo_body
+            raise requests.HTTPError(
+                f"403 Client Error: Forbidden | {geo_body}",
+                response=err_resp,
+            )
+        return {
+            "vote": "LOW-RISK",
+            "scam_prob": 0.1,
+            "confidence": 0.9,
+            "risk_level": "LOW",
+            "key_cues": [],
+            "analysis": "DeepSeek succeeded on OpenRouter",
+        }
+
+    with patch.object(council, "_call_openrouter_api", side_effect=geo_blocked_except_deepseek):
+        res = asyncio.run(council._execute_agent("cyber_financial_analyst", spec, "OTP cua ban la 123456"))
+
+    assert res["status"] == "SUCCESS"
+    assert res["provider_used"] == "openrouter"
+    assert res["model_used"] == "deepseek-v4.1-flash"
+    assert "deepseek-v4.1-flash" in called_models
+    assert council.circuit_breaker.is_available("provider:openrouter")
+    assert not council.circuit_breaker.is_available("openrouter:gpt-6.1-sol")
+
