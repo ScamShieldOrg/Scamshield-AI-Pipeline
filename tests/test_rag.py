@@ -183,18 +183,26 @@ def test_single_llm_fallback_uses_normalized_input():
 
 
 def test_startup_shares_single_embedder(monkeypatch):
+    from types import SimpleNamespace
     import api.app as api_module
 
     fake_embedder = object()
+    fake_router = SimpleNamespace(
+        council=None,
+        url_signals=SimpleNamespace(safe_browsing=SimpleNamespace(api_key="")),
+    )
     monkeypatch.setattr(api_module, "router_instance", None)
     monkeypatch.setattr(api_module.app.state, "rag_embedder", None, raising=False)
     monkeypatch.setattr(api_module.app.state, "rag_ingestor", None, raising=False)
+    monkeypatch.delenv("RAG_EMBEDDER_URL", raising=False)
+    monkeypatch.delenv("RAG_ONNX_MODEL_DIR", raising=False)
     monkeypatch.setenv("RAG_ENABLED", "true")
     monkeypatch.setenv("PHISHTANK_AUTO_DOWNLOAD", "false")
+    monkeypatch.setattr(api_module, "ensure_core_schema", lambda: True)
     monkeypatch.setattr(api_module, "apply_rag_migration", lambda: None)
     model_constructor = MagicMock(return_value=fake_embedder)
     monkeypatch.setattr(api_module, "BgeM3Embedder", model_constructor)
-    monkeypatch.setattr(api_module, "TwoTierRouter", MagicMock(return_value=object()))
+    monkeypatch.setattr(api_module, "TwoTierRouter", MagicMock(return_value=fake_router))
     ingestor = MagicMock()
     monkeypatch.setattr(api_module, "RagIngestor", MagicMock(return_value=ingestor))
     api_module.startup_event()
@@ -363,11 +371,11 @@ def test_hybrid_retrieval_boosts_borderline_dense_and_falls_back_without_pg_trgm
                                        "holdout": {"precision": 1.0, "accepted": 2},
                                        "sample_count": 20}), encoding="utf-8")
     cur = MagicMock()
-    # Chunk 10: dense 0.74 (>= 0.68 floor) + lexical 1.0 -> hybrid 0.805 >= 0.80 -> ACCEPTED
-    # Chunk 11: dense 0.50 (< 0.68 floor) + lexical 1.0 -> REJECTED (precision guard)
+    # Chunk 10: dense 0.76 (>= 0.75 floor) + lexical 1.0 (>= 0.60) -> hybrid 0.82 >= 0.80 -> ACCEPTED
+    # Chunk 11: dense 0.70 (< 0.75 floor) + lexical 1.0 -> REJECTED (strict precision guard)
     cur.fetchall.return_value = [
-        (10, "Nguồn Hybrid", "https://example.org/h", "Cảnh báo sinh trắc học QĐ 2345", 0.74, "hash-h", 1.0),
-        (11, "Nguồn Nhiễu", "https://example.org/n", "Từ khóa trùng nhưng sai ngữ nghĩa", 0.50, "hash-n", 1.0),
+        (10, "Nguồn Hybrid", "https://example.org/h", "Cảnh báo sinh trắc học QĐ 2345", 0.76, "hash-h", 1.0),
+        (11, "Nguồn Nhiễu", "https://example.org/n", "Từ khóa trùng nhưng sai ngữ nghĩa", 0.70, "hash-n", 1.0),
     ]
     conn = MagicMock()
     conn.__enter__.return_value.cursor.return_value.__enter__.return_value = cur
@@ -377,7 +385,12 @@ def test_hybrid_retrieval_boosts_borderline_dense_and_falls_back_without_pg_trgm
     assert [c["chunk_id"] for c in chunks] == [10]
     assert meta["status"] == "USED"
     assert meta["retrieval_method"] == "BGE_M3_HYBRID_TRGM"
-    assert chunks[0]["similarity"] == 0.805
+    assert meta["similarity_kind"] == "hybrid_cosine_trgm_not_scam_probability"
+    assert chunks[0]["similarity"] == 0.82
+    executed_sql = cur.execute.call_args.args[0]
+    assert "WITH dense_top AS" in executed_sql
+    assert "lexical_top AS" in executed_sql
+    assert "<%%" in executed_sql
 
     # Fallback when pg_trgm extension is missing
     class UndefinedFunction(Exception):
@@ -395,6 +408,64 @@ def test_hybrid_retrieval_boosts_borderline_dense_and_falls_back_without_pg_trgm
     fb_chunks, fb_meta = RagRetriever(FakeEmbedder(), threshold_path=calibration).retrieve("cập nhật sinh trắc học")
     assert [c["chunk_id"] for c in fb_chunks] == [12]
     assert fb_meta["retrieval_method"] == "BGE_M3_DENSE_COSINE"
+    assert fb_meta["similarity_kind"] == "cosine_not_scam_probability"
+
+
+def test_remote_embedder_timeout_fails_fast_to_unavailable(monkeypatch, tmp_path):
+    import httpx
+
+    calibration = tmp_path / "threshold.json"
+    calibration.write_text(json.dumps({"embedding_model": MODEL_NAME, "embedding_version": MODEL_REVISION,
+                                       "similarity_threshold": 0.80, "calibration_precision": 1.0,
+                                       "holdout": {"precision": 1.0, "accepted": 2},
+                                       "sample_count": 20}), encoding="utf-8")
+    monkeypatch.setattr("httpx.Client.post", MagicMock(side_effect=httpx.ReadTimeout("timed out")))
+    embedder = RemoteBgeM3Embedder("https://demo.ngrok-free.app/embed", timeout=2.5)
+    try:
+        chunks, meta = RagRetriever(embedder, threshold_path=calibration).retrieve("tin nhắn test timeout")
+        assert chunks == []
+        assert meta["status"] == "UNAVAILABLE"
+        assert meta["reason"] == "ReadTimeout"
+    finally:
+        embedder.close()
+
+
+def test_onnx_embedder_cls_pooling_and_l2_normalization(monkeypatch, tmp_path):
+    import numpy as np
+    from types import SimpleNamespace
+    from pipeline.rag import OnnxBgeM3Embedder
+
+    (tmp_path / "bge_m3_int8.onnx").write_bytes(b"fake-onnx")
+
+    class FakeSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="input_ids"), SimpleNamespace(name="attention_mask")]
+
+        def run(self, _outputs, ort_inputs):
+            batch = ort_inputs["input_ids"].shape[0]
+            arr = np.zeros((batch, 4, 1024), dtype=np.float32)
+            arr[:, 0, 0] = 3.0
+            arr[:, 0, 1] = 4.0
+            return [arr]
+
+    fake_ort = SimpleNamespace(
+        SessionOptions=lambda: SimpleNamespace(graph_optimization_level=None),
+        GraphOptimizationLevel=SimpleNamespace(ORT_ENABLE_ALL=99),
+        InferenceSession=lambda *args, **kwargs: FakeSession(),
+    )
+    fake_tok = MagicMock(return_value={
+        "input_ids": np.ones((1, 4), dtype=np.int64),
+        "attention_mask": np.ones((1, 4), dtype=np.int64),
+    })
+    monkeypatch.setitem(__import__("sys").modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: fake_tok)
+
+    embedder = OnnxBgeM3Embedder(tmp_path)
+    vecs = embedder.encode(["Tin nhắn kiểm thử ONNX"])
+    assert len(vecs) == 1
+    assert len(vecs[0]) == 1024
+    assert abs(vecs[0][0] - 0.6) < 1e-5
+    assert abs(vecs[0][1] - 0.8) < 1e-5
 
 
 def test_approved_cases_corpus_matches_ingestor_schema():
@@ -490,10 +561,42 @@ def test_council_strong_consensus_without_rag_citation_sets_advisory_and_allows_
     assert weak_res["tier2_telemetry"]["grounding_status"] == "UNGROUNDED_DOWNGRADED"
     assert cache.store.call_count == 0
 
+    # Regression #1 & #2: ungrounded LOW-RISK (even with url_threat_match=True or 3-0 votes)
+    # and 2 weak SCAM-RISK live votes (< 0.75) MUST fail closed to UNKNOWN and never cache.
+    from pipeline.rag_grounding import has_strong_non_rag_consensus
+
+    assert has_strong_non_rag_consensus({"specialist_votes": {}}, "LOW-RISK", url_threat_match=True) is False
+    assert has_strong_non_rag_consensus({"specialist_votes": {}}, "SCAM-RISK", url_threat_match=True) is True
+    assert has_strong_non_rag_consensus(
+        {
+            "specialist_votes": {
+                "cyber_financial_analyst": {"status": "SUCCESS", "vote": "LOW-RISK", "scam_prob": 0.05},
+                "psycholinguistic_slang_profiler": {"status": "SUCCESS", "vote": "LOW-RISK", "scam_prob": 0.05},
+                "public_defender_advocate": {"status": "SUCCESS", "vote": "LOW-RISK", "scam_prob": 0.05},
+            }
+        },
+        "LOW-RISK",
+    ) is False
+    assert has_strong_non_rag_consensus(
+        {
+            "specialist_votes": {
+                "cyber_financial_analyst": {"status": "SUCCESS", "vote": "SCAM-RISK", "scam_prob": 0.65},
+                "psycholinguistic_slang_profiler": {"status": "SUCCESS", "vote": "SCAM-RISK", "scam_prob": 0.65},
+                "public_defender_advocate": {"status": "DEGRADED_FALLBACK", "vote": "LOW-RISK", "scam_prob": 0.50},
+            }
+        },
+        "SCAM-RISK",
+    ) is False
+
 
 def test_startup_uses_remote_embedder_when_url_configured(monkeypatch):
+    from types import SimpleNamespace
     import api.app as api_module
 
+    fake_router = SimpleNamespace(
+        council=None,
+        url_signals=SimpleNamespace(safe_browsing=SimpleNamespace(api_key="")),
+    )
     monkeypatch.setattr(api_module, "router_instance", None)
     monkeypatch.setattr(api_module.app.state, "rag_embedder", None, raising=False)
     monkeypatch.setattr(api_module.app.state, "rag_ingestor", None, raising=False)
@@ -501,10 +604,11 @@ def test_startup_uses_remote_embedder_when_url_configured(monkeypatch):
     monkeypatch.setenv("RAG_EMBEDDER_URL", "https://demo.ngrok-free.app/embed")
     monkeypatch.setenv("RAG_EMBEDDER_TOKEN", "embed-secret")
     monkeypatch.setenv("PHISHTANK_AUTO_DOWNLOAD", "false")
+    monkeypatch.setattr(api_module, "ensure_core_schema", lambda: True)
     monkeypatch.setattr(api_module, "apply_rag_migration", lambda: None)
     local_constructor = MagicMock()
     monkeypatch.setattr(api_module, "BgeM3Embedder", local_constructor)
-    monkeypatch.setattr(api_module, "TwoTierRouter", MagicMock(return_value=object()))
+    monkeypatch.setattr(api_module, "TwoTierRouter", MagicMock(return_value=fake_router))
     ingestor = MagicMock()
     monkeypatch.setattr(api_module, "RagIngestor", MagicMock(return_value=ingestor))
 

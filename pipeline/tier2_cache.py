@@ -16,6 +16,7 @@ Description:
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import hmac
 import json
@@ -25,6 +26,7 @@ import re
 import threading
 import unicodedata
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
@@ -88,23 +90,32 @@ def extract_indicators(text: str, input_type: str = "MESSAGE") -> List[str]:
     return combined
 
 
-def compute_indicator_hash(text: str, input_type: str = "MESSAGE") -> str:
-    """Compute SHA-256 over sorted indicator set to prevent indicator spoofing."""
+def _cache_hmac_secret(secret_key: Optional[str] = None) -> bytes:
+    raw = secret_key if secret_key is not None else (os.getenv("CACHE_HMAC_SECRET", "").strip() or "scamshield-cache-salt-v1")
+    return raw.encode("utf-8")
+
+
+def compute_indicator_hash(
+    text: str,
+    input_type: str = "MESSAGE",
+    secret_key: Optional[str] = None,
+) -> str:
+    """Compute keyed HMAC-SHA256 over sorted indicator set to prevent spoofing and phone rainbow tables."""
     indicators = extract_indicators(text, input_type=input_type)
     if not indicators:
         return ""
     joined = "|".join(indicators)
-    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+    return hmac.new(_cache_hmac_secret(secret_key), joined.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def compute_exact_hash(
     text: str,
-    secret_key: str = "scamshield-cache-salt-v1",
+    secret_key: Optional[str] = None,
     input_type: str = "MESSAGE",
 ) -> str:
     """HMAC-SHA256 of normalized text to protect against dictionary rainbow tables."""
     norm = normalize_cache_text(text, input_type=input_type)
-    return hmac.new(secret_key.encode("utf-8"), norm.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(_cache_hmac_secret(secret_key), norm.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 DEFAULT_MODEL_VERSION = "ForensicCouncil-v2.0"
@@ -120,6 +131,22 @@ def _resolve_verdict_and_label(raw_result: Dict[str, Any]) -> tuple[str, str]:
     if raw_label in {"UNKNOWN", "REVIEW", "SUSPICIOUS_REVIEW"} or raw_result.get("is_unknown") is True:
         return "UNKNOWN", "UNKNOWN"
     return "LOW_RISK", "LOW-RISK"
+
+
+@dataclass
+class _InflightSyncSlot:
+    event: threading.Event = field(default_factory=threading.Event)
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[BaseException] = None
+    completed: bool = False
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        return self.event.wait(timeout=timeout)
+
+
+@dataclass
+class _InflightAsyncSlot:
+    future: asyncio.Future
 
 
 class Tier2CacheManager:
@@ -145,8 +172,8 @@ class Tier2CacheManager:
         self.default_unknown_ttl_hours = default_unknown_ttl_hours
         self.max_memory_entries = max(1, int(max_memory_entries))
         self._memory_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
-        self._inflight: Dict[str, threading.Event] = {}
-        self._async_inflight: Dict[tuple[int, str], asyncio.Event] = {}
+        self._inflight: Dict[str, _InflightSyncSlot] = {}
+        self._async_inflight: Dict[tuple[int, str], _InflightAsyncSlot] = {}
         self._lock = threading.Lock()
 
     def _put_memory_locked(self, key: str, entry: Dict[str, Any], now: datetime) -> None:
@@ -183,23 +210,32 @@ class Tier2CacheManager:
         model_version: str = DEFAULT_MODEL_VERSION,
         prompt_version: str = DEFAULT_PROMPT_VERSION,
         policy_version: str = DEFAULT_POLICY_VERSION,
-    ) -> tuple[str, bool, threading.Event]:
-        """Single-flight coordinator: returns (key, is_leader, event)."""
+    ) -> tuple[str, bool, _InflightSyncSlot]:
+        """Single-flight coordinator: returns (key, is_leader, slot)."""
         key = self.build_key(input_type, content, model_version, prompt_version, policy_version)
         with self._lock:
             existing = self._inflight.get(key)
             if existing is not None:
                 return key, False, existing
-            event = threading.Event()
-            self._inflight[key] = event
-            return key, True, event
+            slot = _InflightSyncSlot()
+            self._inflight[key] = slot
+            return key, True, slot
 
-    def release_inflight(self, key: str) -> None:
-        """Signal all waiting followers and clear the in-flight entry."""
+    def release_inflight(
+        self,
+        key: str,
+        *,
+        result: Optional[Dict[str, Any]] = None,
+        error: Optional[BaseException] = None,
+    ) -> None:
+        """Deliver leader outcome (result or error) to waiting followers and clear the in-flight slot."""
         with self._lock:
-            event = self._inflight.pop(key, None)
-        if event is not None:
-            event.set()
+            slot = self._inflight.pop(key, None)
+        if slot is not None:
+            slot.result = copy.deepcopy(result) if result is not None else None
+            slot.error = error
+            slot.completed = True
+            slot.event.set()
 
     def acquire_inflight_async(
         self,
@@ -208,23 +244,36 @@ class Tier2CacheManager:
         model_version: str = DEFAULT_MODEL_VERSION,
         prompt_version: str = DEFAULT_PROMPT_VERSION,
         policy_version: str = DEFAULT_POLICY_VERSION,
-    ) -> tuple[tuple[int, str], bool, asyncio.Event]:
-        """Event-loop-native single-flight coordinator (0 worker threads for waiting followers)."""
-        loop_id = id(asyncio.get_running_loop())
+    ) -> tuple[tuple[int, str], bool, _InflightAsyncSlot]:
+        """Event-loop-native single-flight coordinator sharing leader outcome via Future (0 worker threads)."""
+        loop = asyncio.get_running_loop()
         key = self.build_key(input_type, content, model_version, prompt_version, policy_version)
-        token = (loop_id, key)
+        token = (id(loop), key)
         existing = self._async_inflight.get(token)
         if existing is not None:
             return token, False, existing
-        event = asyncio.Event()
-        self._async_inflight[token] = event
-        return token, True, event
+        future = loop.create_future()
+        slot = _InflightAsyncSlot(future=future)
+        self._async_inflight[token] = slot
+        return token, True, slot
 
-    def release_inflight_async(self, token: tuple[int, str]) -> None:
-        """Wake all async followers awaiting the same cache key."""
-        event = self._async_inflight.pop(token, None)
-        if event is not None:
-            event.set()
+    def release_inflight_async(
+        self,
+        token: tuple[int, str],
+        *,
+        result: Optional[Dict[str, Any]] = None,
+        error: Optional[BaseException] = None,
+    ) -> None:
+        """Resolve the shared Future with leader outcome and prevent unhandled Future exception warnings."""
+        slot = self._async_inflight.pop(token, None)
+        if slot is None or slot.future.done():
+            return
+        if error is not None:
+            slot.future.set_exception(error)
+            # Mark exception as retrieved so Python never warns when there are zero followers.
+            slot.future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        else:
+            slot.future.set_result(copy.deepcopy(result) if result is not None else None)
 
     def lookup_memory(
         self,
@@ -256,7 +305,7 @@ class Tier2CacheManager:
                     del self._memory_cache[key]
         return None
 
-    def lookup(
+    def lookup_postgres(
         self,
         input_type: str,
         content: str,
@@ -264,28 +313,14 @@ class Tier2CacheManager:
         prompt_version: str = DEFAULT_PROMPT_VERSION,
         policy_version: str = DEFAULT_POLICY_VERSION,
     ) -> Optional[Dict[str, Any]]:
-        """
-        Check if an authentic Tier-2 analysis exists in cache.
-        Returns cached result dictionary if valid and unexpired; None otherwise.
-        """
+        """Query only L2 PostgreSQL via the shared pool and backfill L1 RAM on hit."""
         import time
         started = time.perf_counter()
-        memory_hit = self.lookup_memory(
-            input_type=input_type,
-            content=content,
-            model_version=model_version,
-            prompt_version=prompt_version,
-            policy_version=policy_version,
-        )
-        if memory_hit is not None:
-            return memory_hit
-
         exact_h = compute_exact_hash(content, input_type=input_type)
         indicator_h = compute_indicator_hash(content, input_type=input_type)
         key = self._cache_key(input_type, exact_h, model_version, prompt_version, policy_version)
         now = self._now()
 
-        # 2. Check Postgres DB via shared connection pool
         try:
             with get_connection(self.database_url, connect_timeout=1.0) as conn:
                 with conn.cursor() as cur:
@@ -332,6 +367,35 @@ class Tier2CacheManager:
 
         return None
 
+    def lookup(
+        self,
+        input_type: str,
+        content: str,
+        model_version: str = DEFAULT_MODEL_VERSION,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        policy_version: str = DEFAULT_POLICY_VERSION,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Check if an authentic Tier-2 analysis exists in L1 memory or L2 PostgreSQL cache.
+        Returns cached result dictionary if valid and unexpired; None otherwise.
+        """
+        memory_hit = self.lookup_memory(
+            input_type=input_type,
+            content=content,
+            model_version=model_version,
+            prompt_version=prompt_version,
+            policy_version=policy_version,
+        )
+        if memory_hit is not None:
+            return memory_hit
+        return self.lookup_postgres(
+            input_type=input_type,
+            content=content,
+            model_version=model_version,
+            prompt_version=prompt_version,
+            policy_version=policy_version,
+        )
+
     def _build_store_record(
         self,
         input_type: str,
@@ -355,7 +419,9 @@ class Tier2CacheManager:
         if verdict == "UNKNOWN":
             expires_at = now + timedelta(hours=self.default_unknown_ttl_hours)
         else:
-            ttl_days = self.default_sms_ttl_days if input_type != "URL" else self.default_url_ttl_days
+            # SMS containing URLs can turn malicious quickly; cap TTL to default_url_ttl_days (3d).
+            has_url = input_type == "URL" or bool(URL_RE.search(content))
+            ttl_days = self.default_url_ttl_days if has_url else self.default_sms_ttl_days
             expires_at = now + timedelta(days=ttl_days)
 
         default_risk = "HIGH" if verdict == "SCAM_RISK" else ("UNKNOWN" if verdict == "UNKNOWN" else "LOW")

@@ -307,22 +307,45 @@ def format_rag_evidence(chunks: list[dict[str, Any]]) -> str:
 
 HYBRID_DENSE_WEIGHT = 0.75
 HYBRID_LEXICAL_WEIGHT = 0.25
-HYBRID_DENSE_FLOOR_MARGIN = 0.12
+HYBRID_DENSE_FLOOR_MARGIN = 0.05
+HYBRID_MIN_LEXICAL = 0.60
 
-_HYBRID_RETRIEVE_SQL = """SELECT c.id, d.title, d.source_url, c.chunk_text,
-          1 - (c.embedding::vector(1024) <=> %s::vector(1024)) AS dense_similarity,
-          c.chunk_hash,
-          word_similarity(%s, c.chunk_text) AS lexical_similarity
-   FROM rag_chunks c JOIN rag_documents d ON d.id = c.document_id
-   WHERE d.review_status = 'VERIFIED' AND d.is_active = true
-     AND (d.effective_at IS NULL OR d.effective_at <= now())
-     AND (d.expires_at IS NULL OR d.expires_at > now())
-     AND c.is_active = true AND c.embedding IS NOT NULL
-     AND vector_dims(c.embedding) = 1024
-     AND c.embedding_model = %s AND c.embedding_version = %s
-   ORDER BY (0.75 * (1 - (c.embedding::vector(1024) <=> %s::vector(1024)))
-             + 0.25 * word_similarity(%s, c.chunk_text)) DESC, c.id
-   LIMIT 8"""
+_HYBRID_RETRIEVE_SQL = """WITH dense_top AS (
+    SELECT c.id, d.title, d.source_url, c.chunk_text, c.chunk_hash,
+           1 - (c.embedding::vector(1024) <=> %s::vector(1024)) AS dense_similarity
+    FROM rag_chunks c JOIN rag_documents d ON d.id = c.document_id
+    WHERE d.review_status = 'VERIFIED' AND d.is_active = true
+      AND (d.effective_at IS NULL OR d.effective_at <= now())
+      AND (d.expires_at IS NULL OR d.expires_at > now())
+      AND c.is_active = true AND c.embedding IS NOT NULL
+      AND vector_dims(c.embedding) = 1024
+      AND c.embedding_model = %s AND c.embedding_version = %s
+    ORDER BY c.embedding::vector(1024) <=> %s::vector(1024)
+    LIMIT 20
+),
+lexical_top AS (
+    SELECT c.id, d.title, d.source_url, c.chunk_text, c.chunk_hash,
+           1 - (c.embedding::vector(1024) <=> %s::vector(1024)) AS dense_similarity
+    FROM rag_chunks c JOIN rag_documents d ON d.id = c.document_id
+    WHERE d.review_status = 'VERIFIED' AND d.is_active = true
+      AND (d.effective_at IS NULL OR d.effective_at <= now())
+      AND (d.expires_at IS NULL OR d.expires_at > now())
+      AND c.is_active = true AND c.embedding IS NOT NULL
+      AND vector_dims(c.embedding) = 1024
+      AND c.embedding_model = %s AND c.embedding_version = %s
+      AND %s <%% c.chunk_text
+    LIMIT 20
+),
+candidates AS (
+    SELECT * FROM dense_top
+    UNION
+    SELECT * FROM lexical_top
+)
+SELECT id, title, source_url, chunk_text, dense_similarity, chunk_hash,
+       word_similarity(%s, chunk_text) AS lexical_similarity
+FROM candidates
+ORDER BY (0.75 * dense_similarity + 0.25 * word_similarity(%s, chunk_text)) DESC, id
+LIMIT 8"""
 
 _DENSE_ONLY_RETRIEVE_SQL = """SELECT c.id, d.title, d.source_url, c.chunk_text,
           1 - (c.embedding::vector(1024) <=> %s::vector(1024)) AS similarity,
@@ -353,8 +376,13 @@ class RagRetriever:
         model = self.embedder.model_name if self.embedder else MODEL_NAME
         version = self.embedder.revision if self.embedder else MODEL_REVISION
         retrieval_method = "BGE_M3_HYBRID_TRGM" if self.hybrid_enabled else "BGE_M3_DENSE_COSINE"
+        similarity_kind = (
+            "hybrid_cosine_trgm_not_scam_probability"
+            if self.hybrid_enabled
+            else "cosine_not_scam_probability"
+        )
         meta: dict[str, Any] = {"status": "UNAVAILABLE", "embedding_model": model,
-                                "embedding_version": version, "similarity_kind": "cosine_not_scam_probability",
+                                "embedding_version": version, "similarity_kind": similarity_kind,
                                 "retrieval_method": retrieval_method, "threshold": None, "sources": []}
         try:
             if self.embedder is None:
@@ -374,7 +402,11 @@ class RagRetriever:
                         try:
                             cur.execute(
                                 _HYBRID_RETRIEVE_SQL,
-                                (literal, lexical_query, model, version, literal, lexical_query),
+                                (
+                                    literal, model, version, literal,
+                                    literal, model, version, lexical_query,
+                                    lexical_query, lexical_query,
+                                ),
                             )
                             rows = cur.fetchall()
                         except Exception as hybrid_exc:
@@ -384,6 +416,7 @@ class RagRetriever:
                                     conn.rollback()
                                 retrieval_method = "BGE_M3_DENSE_COSINE"
                                 meta["retrieval_method"] = retrieval_method
+                                meta["similarity_kind"] = "cosine_not_scam_probability"
                                 cur.execute(_DENSE_ONLY_RETRIEVE_SQL, (literal, model, version, literal))
                                 rows = cur.fetchall()
                             else:
@@ -412,7 +445,12 @@ class RagRetriever:
                 if top_score is None or effective_sim > top_score:
                     top_score = effective_sim
                 passes_dense = dense_sim >= threshold
-                passes_hybrid = has_lexical and hybrid_sim >= threshold and dense_sim >= dense_floor
+                passes_hybrid = (
+                    has_lexical
+                    and hybrid_sim >= threshold
+                    and dense_sim >= dense_floor
+                    and lexical_sim >= HYBRID_MIN_LEXICAL
+                )
                 if not (passes_dense or passes_hybrid) or chunk_hash in seen_hashes:
                     continue
                 seen_hashes.add(chunk_hash)

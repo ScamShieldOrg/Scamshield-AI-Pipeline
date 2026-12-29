@@ -13,6 +13,7 @@ Description:
 """
 
 import asyncio
+import copy
 import time
 import json
 import logging
@@ -20,10 +21,12 @@ from typing import Dict, List, Optional, Any
 from .model_registry import ModelRegistry
 from .local_classifier import LocalPhoBERTClassifier
 from .forensic_council import ForensicCouncil, filter_cited_chunk_ids
-from .sensitive_highlights import (
-    extract_verified_sensitive_highlights,
-    recalibrate_highlights_severity,
+from .rag_grounding import (
+    enforce_rag_grounding as _enforce_rag_grounding,
+    has_strong_non_rag_consensus as _has_strong_non_rag_consensus,
+    resolve_council_deliberation as _resolve_council_deliberation,
 )
+from .sensitive_highlights import extract_verified_sensitive_highlights
 from .url_signals import UrlSignals, council_evidence, extract_urls
 from .deterministic_features import should_escalate_tier1_guardrail
 from .rag import RagRetriever, normalize_tier2_input, format_rag_evidence, MODEL_NAME, MODEL_REVISION
@@ -41,141 +44,6 @@ if not logger.handlers:
 
 SYSTEM_PROMPT_TIER_2_VERSION = "tier2-fallback-v1.1"
 COUNCIL_PROMPT_VERSION = "forensic-council-v1.1"
-
-
-def _has_strong_non_rag_consensus(
-    council_res: Dict[str, Any],
-    final_label: str,
-    *,
-    url_threat_match: bool = False,
-) -> bool:
-    """Return True when live Council specialists or verified URL threat signals strongly support the verdict without RAG."""
-    if final_label == "UNKNOWN" or council_res.get("degraded_fallback"):
-        return False
-    if url_threat_match:
-        return True
-
-    raw_votes = council_res.get("specialist_votes")
-    if isinstance(raw_votes, dict):
-        votes = [(k, v) for k, v in raw_votes.items() if isinstance(v, dict)]
-    elif isinstance(raw_votes, list):
-        votes = [(str(v.get("role_key") or i), v) for i, v in enumerate(raw_votes) if isinstance(v, dict)]
-    else:
-        return False
-
-    live_votes = [(k, v) for k, v in votes if v.get("status") != "DEGRADED_FALLBACK"]
-    if len(live_votes) >= 2 and all(v.get("vote") == final_label for _, v in live_votes):
-        return True
-
-    investigators = [
-        v for k, v in live_votes
-        if k in {"cyber_financial_analyst", "psycholinguistic_slang_profiler"}
-        or v.get("role_id") in {"ROLE_CYBER_BANK", "ROLE_PSYCHO_TEENCODE"}
-    ]
-    if len(investigators) == 2 and all(v.get("vote") == final_label for v in investigators):
-        if final_label == "SCAM-RISK":
-            return all(float(v.get("scam_prob", 0.0)) >= 0.75 for v in investigators)
-        if final_label == "LOW-RISK":
-            return all(float(v.get("scam_prob", 1.0)) <= 0.25 for v in investigators)
-    return False
-
-
-def _enforce_rag_grounding(
-    rag_chunks: List[Dict[str, Any]],
-    rag_prompt: str,
-    cited_chunk_ids: List[int],
-    final_label: str,
-    risk_level: str,
-    explanation: str,
-    specialist_votes: Optional[Dict[str, Any]] = None,
-    *,
-    strong_non_rag_consensus: bool = False,
-) -> tuple[str, str, str, str]:
-    """Verify RAG citations; preserve strong Council/URL consensus as UNGROUNDED_ADVISORY instead of downgrading to UNKNOWN."""
-    if not rag_chunks:
-        return final_label, risk_level, explanation, "NO_RAG_EVIDENCE"
-
-    if not cited_chunk_ids and strong_non_rag_consensus:
-        if isinstance(specialist_votes, dict):
-            for vote in specialist_votes.values():
-                if not isinstance(vote, dict):
-                    continue
-                vote["cited_chunk_ids"] = []
-                vote["grounding_status"] = "UNGROUNDED_ADVISORY"
-        return final_label, risk_level, explanation, "UNGROUNDED_ADVISORY"
-
-    if isinstance(specialist_votes, dict):
-        for vote in specialist_votes.values():
-            if not isinstance(vote, dict):
-                continue
-            vote_cites = filter_cited_chunk_ids(vote.get("cited_chunk_ids"), rag_prompt)
-            vote["cited_chunk_ids"] = vote_cites
-            if not vote_cites:
-                vote["grounding_status"] = "UNGROUNDED_REJECTED"
-                vote["analysis"] = "Giải thích bị từ chối do thiếu trích dẫn bằng chứng RAG đã xác thực."
-                if "rationale" in vote:
-                    vote["rationale"] = vote["analysis"]
-            else:
-                vote["grounding_status"] = "VERIFIED"
-
-    if not cited_chunk_ids:
-        return (
-            "UNKNOWN",
-            "MEDIUM",
-            "Giải thích của AI không có trích dẫn bằng chứng RAG đã xác thực nên đã bị gắn cờ và hạ về UNKNOWN để hậu kiểm.",
-            "UNGROUNDED_DOWNGRADED",
-        )
-    return final_label, risk_level, explanation, "VERIFIED"
-
-
-def _resolve_council_deliberation(
-    original_message: str,
-    council_res: Dict[str, Any],
-    final_label: str,
-) -> Optional[Dict[str, Any]]:
-    deliberation = council_res.get("council_deliberation")
-    if not isinstance(deliberation, dict):
-        return deliberation
-
-    updated = dict(deliberation)
-    raw_votes = council_res.get("specialist_votes")
-    votes_list = (
-        list(raw_votes.values())
-        if isinstance(raw_votes, dict)
-        else (raw_votes if isinstance(raw_votes, list) else [])
-    )
-    existing = updated.get("sensitive_highlights")
-    has_explicit_vote_phrases = any(
-        isinstance(vote, dict)
-        and isinstance(vote.get("sensitive_phrases"), list)
-        and len(vote["sensitive_phrases"]) > 0
-        for vote in votes_list
-    )
-
-    if has_explicit_vote_phrases:
-        updated["sensitive_highlights"] = extract_verified_sensitive_highlights(
-            original_message, votes_list, final_label
-        )
-    elif isinstance(existing, list) and existing:
-        recalibrated = (
-            recalibrate_highlights_severity(existing, final_label)
-            if final_label != council_res.get("final_label")
-            else existing
-        )
-        updated["sensitive_highlights"] = extract_verified_sensitive_highlights(
-            original_message,
-            [
-                {"role_id": item.get("source_role", "TIER2_CLOUD"), "sensitive_phrases": [item]}
-                for item in recalibrated
-                if isinstance(item, dict)
-            ],
-            final_label,
-        )
-    else:
-        updated["sensitive_highlights"] = extract_verified_sensitive_highlights(
-            original_message, votes_list, final_label
-        )
-    return updated
 
 
 SYSTEM_PROMPT_TIER_2 = """Bạn là chuyên gia an ninh mạng ScamShield-VN chuyên phân tích và phát hiện tin nhắn lừa đảo tiếng Việt (SMS, Zalo, Telegram, Facebook).
@@ -454,10 +322,11 @@ class TwoTierRouter:
         cache_input_type = "MESSAGE"
         model_ver, prompt_ver, policy_ver = self._cache_versions()
         cache_enabled = self.cache_manager is not None and use_cache
+        bypass_cache_lookup = force_tier2 or bool(ctx.get("url_threat_match"))
         inflight_key: Optional[str] = None
         is_leader = False
 
-        if cache_enabled and not force_tier2:
+        if cache_enabled and not bypass_cache_lookup:
             try:
                 cached_hit = self.cache_manager.lookup(
                     input_type=cache_input_type,
@@ -472,7 +341,7 @@ class TwoTierRouter:
             if cached_hit is not None:
                 return cached_hit
 
-            inflight_key, is_leader, inflight_event = self.cache_manager.acquire_inflight(
+            inflight_key, is_leader, inflight_slot = self.cache_manager.acquire_inflight(
                 input_type=cache_input_type,
                 content=message,
                 model_version=model_ver,
@@ -481,7 +350,21 @@ class TwoTierRouter:
             )
             if not is_leader:
                 logger.info("Tier-2 Single-Flight: waiting for in-flight analysis to finish...")
-                inflight_event.wait(timeout=45.0)
+                finished = inflight_slot.wait(timeout=45.0)
+                if finished:
+                    if inflight_slot.error is not None:
+                        raise inflight_slot.error
+                    cached_hit = self.cache_manager.lookup_memory(
+                        input_type=cache_input_type,
+                        content=message,
+                        model_version=model_ver,
+                        prompt_version=prompt_ver,
+                        policy_version=policy_ver,
+                    )
+                    if cached_hit is not None:
+                        return cached_hit
+                    if inflight_slot.result is not None:
+                        return copy.deepcopy(inflight_slot.result)
                 try:
                     cached_hit = self.cache_manager.lookup(
                         input_type=cache_input_type,
@@ -495,7 +378,11 @@ class TwoTierRouter:
                     cached_hit = None
                 if cached_hit is not None:
                     return cached_hit
-            else:
+
+        leader_result: Optional[Dict[str, Any]] = None
+        leader_error: Optional[BaseException] = None
+        try:
+            if is_leader and self.cache_manager is not None:
                 memory_hit = self.cache_manager.lookup_memory(
                     input_type=cache_input_type,
                     content=message,
@@ -504,15 +391,15 @@ class TwoTierRouter:
                     policy_version=policy_ver,
                 )
                 if memory_hit is not None:
-                    self.cache_manager.release_inflight(inflight_key)
+                    leader_result = memory_hit
                     return memory_hit
 
-        try:
             result = self._execute_tier2(
                 message=message,
                 start_overall=start_overall,
                 **ctx,
             )
+            leader_result = result
             if cache_enabled and self._is_cacheable_tier2_result(result):
                 try:
                     payload_to_store = {**result, "scan_id": scan_id} if scan_id else result
@@ -527,9 +414,16 @@ class TwoTierRouter:
                 except Exception as e:
                     logger.warning(f"Failed to store Tier-2 analysis in cache: {e}")
             return result
+        except BaseException as exc:
+            leader_error = exc
+            raise
         finally:
             if is_leader and inflight_key is not None and self.cache_manager is not None:
-                self.cache_manager.release_inflight(inflight_key)
+                self.cache_manager.release_inflight(
+                    inflight_key,
+                    result=leader_result,
+                    error=leader_error,
+                )
 
     async def classify_async(
         self,
@@ -552,10 +446,11 @@ class TwoTierRouter:
         cache_input_type = "MESSAGE"
         model_ver, prompt_ver, policy_ver = self._cache_versions()
         cache_enabled = self.cache_manager is not None and use_cache
+        bypass_cache_lookup = force_tier2 or bool(ctx.get("url_threat_match"))
         inflight_token = None
         is_leader = False
 
-        if cache_enabled and not force_tier2:
+        if cache_enabled and not bypass_cache_lookup:
             cached_hit = self.cache_manager.lookup_memory(
                 input_type=cache_input_type,
                 content=message,
@@ -566,7 +461,7 @@ class TwoTierRouter:
             if cached_hit is None:
                 try:
                     cached_hit = await asyncio.to_thread(
-                        self.cache_manager.lookup,
+                        self.cache_manager.lookup_postgres,
                         cache_input_type,
                         message,
                         model_ver,
@@ -579,7 +474,7 @@ class TwoTierRouter:
             if cached_hit is not None:
                 return cached_hit
 
-            inflight_token, is_leader, inflight_event = self.cache_manager.acquire_inflight_async(
+            inflight_token, is_leader, inflight_slot = self.cache_manager.acquire_inflight_async(
                 input_type=cache_input_type,
                 content=message,
                 model_version=model_ver,
@@ -589,31 +484,41 @@ class TwoTierRouter:
             if not is_leader:
                 logger.info("Tier-2 Single-Flight (async): awaiting in-flight analysis...")
                 try:
-                    await asyncio.wait_for(inflight_event.wait(), timeout=45.0)
+                    shared_result = await asyncio.wait_for(asyncio.shield(inflight_slot.future), timeout=45.0)
                 except asyncio.TimeoutError:
                     logger.warning("Tier-2 Single-Flight (async): wait timed out after 45s")
-                cached_hit = self.cache_manager.lookup_memory(
-                    input_type=cache_input_type,
-                    content=message,
-                    model_version=model_ver,
-                    prompt_version=prompt_ver,
-                    policy_version=policy_ver,
-                )
-                if cached_hit is None:
-                    try:
-                        cached_hit = await asyncio.to_thread(
-                            self.cache_manager.lookup,
-                            cache_input_type,
-                            message,
-                            model_ver,
-                            prompt_ver,
-                            policy_ver,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Cache lookup after async single-flight wait failed: {e}")
+                    shared_result = None
+                else:
+                    cached_hit = self.cache_manager.lookup_memory(
+                        input_type=cache_input_type,
+                        content=message,
+                        model_version=model_ver,
+                        prompt_version=prompt_ver,
+                        policy_version=policy_ver,
+                    )
+                    if cached_hit is not None:
+                        return cached_hit
+                    if shared_result is not None:
+                        return copy.deepcopy(shared_result)
+                try:
+                    cached_hit = await asyncio.to_thread(
+                        self.cache_manager.lookup_postgres,
+                        cache_input_type,
+                        message,
+                        model_ver,
+                        prompt_ver,
+                        policy_ver,
+                    )
+                except Exception as e:
+                    logger.warning(f"Cache lookup after async single-flight wait failed: {e}")
+                    cached_hit = None
                 if cached_hit is not None:
                     return cached_hit
-            else:
+
+        leader_result_async: Optional[Dict[str, Any]] = None
+        leader_error_async: Optional[BaseException] = None
+        try:
+            if is_leader and self.cache_manager is not None:
                 memory_hit = self.cache_manager.lookup_memory(
                     input_type=cache_input_type,
                     content=message,
@@ -622,15 +527,15 @@ class TwoTierRouter:
                     policy_version=policy_ver,
                 )
                 if memory_hit is not None:
-                    self.cache_manager.release_inflight_async(inflight_token)
+                    leader_result_async = memory_hit
                     return memory_hit
 
-        try:
             result = await self._execute_tier2_async(
                 message=message,
                 start_overall=start_overall,
                 **ctx,
             )
+            leader_result_async = result
             if cache_enabled and self._is_cacheable_tier2_result(result):
                 try:
                     payload_to_store = {**result, "scan_id": scan_id} if scan_id else result
@@ -650,9 +555,16 @@ class TwoTierRouter:
                 except Exception as e:
                     logger.warning(f"Failed to store Tier-2 analysis in cache: {e}")
             return result
+        except BaseException as exc:
+            leader_error_async = exc
+            raise
         finally:
             if is_leader and inflight_token is not None and self.cache_manager is not None:
-                self.cache_manager.release_inflight_async(inflight_token)
+                self.cache_manager.release_inflight_async(
+                    inflight_token,
+                    result=leader_result_async,
+                    error=leader_error_async,
+                )
 
     def _prepare_tier2_context(self, message: str):
         tier2_input = normalize_tier2_input(message)
