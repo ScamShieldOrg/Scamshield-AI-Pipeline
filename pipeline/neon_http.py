@@ -450,11 +450,23 @@ class NeonHttpCursor:
 
 
 class NeonHttpConnection:
-    """Minimal DB-API / psycopg3-compatible connection over Neon's HTTPS ``/sql`` endpoint."""
+    """Minimal DB-API / psycopg3-compatible connection over Neon's HTTPS ``/sql`` endpoint.
+
+    Note:
+        Neon's ``/sql`` endpoint is stateless; every executed statement auto-commits
+        independently. ``commit()`` and ``rollback()`` are no-ops, so multi-statement
+        writes must be ordered to remain safe and idempotent if interrupted mid-flight.
+    """
 
     def __init__(self, config: NeonHttpConfig, *, connect_timeout: float = 5.0) -> None:
         self.config = config
-        self._timeout = max(config.timeout_seconds, float(connect_timeout))
+        connect_sec = max(0.5, float(connect_timeout))
+        self._timeout = httpx.Timeout(
+            connect=connect_sec,
+            read=config.timeout_seconds,
+            write=config.timeout_seconds,
+            pool=connect_sec,
+        )
         self._client = get_http_client(config.endpoint_url)
 
     def __enter__(self) -> NeonHttpConnection:

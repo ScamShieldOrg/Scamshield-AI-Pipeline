@@ -63,10 +63,23 @@ def test_parse_neon_http_config_defaults_and_env(monkeypatch: pytest.MonkeyPatch
     assert cfg_override.timeout_seconds == 3.0
 
     conn_cold = NeonHttpConnection(cfg, connect_timeout=1.0)
-    assert conn_cold._timeout == 10.0
+    assert isinstance(conn_cold._timeout, httpx.Timeout)
+    assert conn_cold._timeout.connect == 1.0
+    assert conn_cold._timeout.pool == 1.0
+    assert conn_cold._timeout.read == 10.0
+    assert conn_cold._timeout.write == 10.0
+
+    conn_clamped = NeonHttpConnection(cfg, connect_timeout=0.1)
+    assert conn_clamped._timeout.connect == 0.5
+    assert conn_clamped._timeout.pool == 0.5
+    assert conn_clamped._timeout.read == 10.0
+    assert conn_clamped._timeout.write == 10.0
 
     conn_long = NeonHttpConnection(cfg, connect_timeout=25.0)
-    assert conn_long._timeout == 25.0
+    assert conn_long._timeout.connect == 25.0
+    assert conn_long._timeout.pool == 25.0
+    assert conn_long._timeout.read == 10.0
+    assert conn_long._timeout.write == 10.0
 
     with pytest.raises(ValueError):
         parse_neon_http_config("")
@@ -467,3 +480,131 @@ def test_db_auto_migrate_false_skips_startup_and_rag_migrations(monkeypatch: pyt
     api_module.startup_event()
     assert called == {"core": 0, "rag": 0}
     assert api_module.router_instance is not None
+
+
+def test_rag_ingestion_activates_after_chunks_and_deactivates_old_last(monkeypatch: pytest.MonkeyPatch):
+    from pipeline.rag_ingestion import RagIngestor
+
+    monkeypatch.setenv("DB_TRANSPORT", "neon_http")
+    monkeypatch.setenv("DATABASE_URL", NEON_TEST_URL)
+
+    executed: list[tuple[str, list]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        sql = body["query"]
+        params = body["params"]
+        executed.append((sql, params))
+        if sql.lstrip().upper().startswith("SELECT 1 FROM RAG_DOCUMENTS"):
+            return httpx.Response(200, json={"rows": [], "fields": []})
+        if "INSERT INTO rag_documents" in sql:
+            return httpx.Response(200, json={"rows": [["42"]], "fields": [{"name": "id", "dataTypeID": 20}]})
+        return httpx.Response(200, json={"rows": [], "fields": []})
+
+    _install_mock_client(monkeypatch, _handler)
+
+    class _Embedder:
+        model_name = MODEL_NAME
+        revision = MODEL_REVISION
+
+        def encode(self, texts: list[str], priority: str = "ingestion") -> list[list[float]]:
+            return [[0.25] + [0.0] * 1023 for _ in texts]
+
+    text = " ".join(f"tu{i}" for i in range(250))
+    ingestor = RagIngestor(_Embedder(), database_url=NEON_TEST_URL)
+    ingestor._ingest_document(
+        source_key="https://example.org/advisory",
+        title="Canh bao lua dao",
+        text=text,
+        source_type="OFFICIAL_WEB",
+        source_url="https://example.org/advisory",
+    )
+
+    write_sqls = [sql for sql, _ in executed[1:]]
+    assert len(write_sqls) == 5  # 1 insert doc + 2 insert chunks + 1 activate + 1 deactivate old
+    assert "INSERT INTO rag_documents" in write_sqls[0]
+    assert "'VERIFIED',false," in write_sqls[0]
+    assert "DO UPDATE SET is_active = false" in write_sqls[0]
+    assert "INSERT INTO rag_chunks" in write_sqls[1]
+    assert "INSERT INTO rag_chunks" in write_sqls[2]
+    assert "UPDATE rag_documents SET is_active = true" in write_sqls[3]
+    assert executed[4][1][1] == 42
+    assert "UPDATE rag_documents SET is_active = false" in write_sqls[4]
+    assert "id <> $3 AND is_active = true" in write_sqls[4]
+    assert executed[5][1][2] == 42
+
+    # If chunk insert fails mid-flight, older active rows must not have been deactivated
+    failed_sqls: list[str] = []
+
+    def _failing_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        sql = body["query"]
+        failed_sqls.append(sql)
+        if sql.lstrip().upper().startswith("SELECT 1 FROM RAG_DOCUMENTS"):
+            return httpx.Response(200, json={"rows": [], "fields": []})
+        if "INSERT INTO rag_documents" in sql:
+            return httpx.Response(200, json={"rows": [["99"]], "fields": [{"name": "id", "dataTypeID": 20}]})
+        if "INSERT INTO rag_chunks" in sql:
+            return httpx.Response(500, json={"message": "simulated chunk write failure"})
+        return httpx.Response(200, json={"rows": [], "fields": []})
+
+    _install_mock_client(monkeypatch, _failing_handler)
+    with pytest.raises(RuntimeError):
+        ingestor._ingest_document(
+            source_key="https://example.org/advisory",
+            title="Canh bao lua dao",
+            text=text,
+            source_type="OFFICIAL_WEB",
+            source_url="https://example.org/advisory",
+        )
+    assert not any("UPDATE rag_documents" in sql for sql in failed_sqls)
+
+
+def test_deploy_hf_space_skip_models_without_local_weights_and_exclusions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    from scripts import deploy_hf_space
+
+    # Exclusion hardening checks
+    assert deploy_hf_space._is_excluded(".env") is True
+    assert deploy_hf_space._is_excluded(".env.local") is True
+    assert deploy_hf_space._is_excluded("api/.env.production") is True
+    assert deploy_hf_space._is_excluded("config/.gemini_models_cache.json") is True
+    assert deploy_hf_space._is_excluded(".env.example") is False
+    assert deploy_hf_space._is_excluded("config/rag_sources.yaml") is False
+
+    # Minimal repo with no ONNX model weights on disk
+    for rel, content in {
+        "api/app.py": "# api\n",
+        "config/rag_sources.yaml": "allowed_hosts: []\n",
+        "config/.gemini_models_cache.json": '{"cached": true}\n',
+        "config/.env.production": "SECRET=1\n",
+        "hf_space/app.py": "# space\n",
+        "hf_space/requirements.txt": "gradio\n",
+        "hf_space/README.md": "# space\n",
+    }.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    code_manifest = deploy_hf_space.collect_code_manifest(tmp_path)
+    staged_dests = {dest for _, dest in code_manifest}
+    assert "config/.gemini_models_cache.json" not in staged_dests
+    assert "config/.env.production" not in staged_dests
+
+    checks_strict = deploy_hf_space.verify_manifests(code_manifest, [], skip_models=False)
+    assert checks_strict["has_bge_int8"] is False
+    assert checks_strict["has_visobert_v4_int8"] is False
+
+    checks_skip = deploy_hf_space.verify_manifests(code_manifest, [], skip_models=True)
+    assert checks_skip["has_bge_int8"] is True
+    assert checks_skip["has_visobert_v4_int8"] is True
+    assert checks_skip["has_env"] is False
+
+    monkeypatch.setattr(deploy_hf_space, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["deploy_hf_space.py", "--dry-run", "--skip-models", "--repo-id", "example/space"],
+    )
+    assert deploy_hf_space.main() == 0

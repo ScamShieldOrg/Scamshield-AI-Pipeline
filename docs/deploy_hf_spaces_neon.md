@@ -229,6 +229,7 @@ Vào **Settings** của Space → mục **Variables and secrets**, thêm các gi
 | `DATABASE_URL` | Connection string của Neon PostgreSQL từ Bước 1 |
 | `OPENROUTER_API_KEY` | API key OpenRouter cho Tier-2 Forensic Council |
 | `GEMINI_API_KEY` | API key Google Gemini cho Tier-2 fallback / Council |
+| `HF_TOKEN` | *(Bắt buộc khi Model repo dùng `--private`)* Hugging Face Read token để Space tải trọng số ONNX từ Model Hub khi khởi động |
 
 ### Variables (cấu hình runtime)
 | Tên | Giá trị |
@@ -237,12 +238,17 @@ Vào **Settings** của Space → mục **Variables and secrets**, thêm các gi
 | `DB_AUTO_MIGRATE` | `false` |
 | `RAG_ONNX_MODEL_DIR` | `models/bge_m3_onnx_int8` |
 | `PHISHTANK_AUTO_DOWNLOAD` | `true` |
+| `HF_MODELS_REPO_ID` | *(Tùy chọn)* Repo ID trên HF Model Hub chứa trọng số ONNX (mặc định `<SPACE_AUTHOR_NAME>/scamshield-models`) |
 
 > Lưu ý: `DB_AUTO_MIGRATE=false` giúp Space khởi động nhanh hơn và không chạy lại DDL qua HTTP mỗi lần cold-start vì schema đã được khởi tạo ở Bước 1.
 
 ---
 
-## Bước 4: Đóng gói & upload lên HF Space
+## Bước 4: Đóng gói & upload lên HF Model Hub + HF Space
+
+Để tránh giới hạn dung lượng 1 GB của HF Space, script triển khai tách làm **2 repo**:
+- **HF Model repo** (`<user>/scamshield-models`, có thể đổi bằng `--models-repo-id`): chứa các file trọng số ONNX INT8 (`models/bge_m3_onnx_int8`, `models/tier1_v4`). Khi Space khởi động, `app.py` tự tải về ổ đĩa cục bộ của Space.
+- **HF Space repo** (`<user>/<space>`): chỉ chứa mã nguồn Python, cấu hình và `hf_space/{app.py,requirements.txt,README.md}` ở thư mục gốc (~1 MB).
 
 1. Cài `huggingface_hub` (nếu chưa có):
    ```bash
@@ -260,12 +266,16 @@ Vào **Settings** của Space → mục **Variables and secrets**, thêm các gi
    ```bash
    python scripts/deploy_hf_space.py --dry-run --repo-id <user>/<space>
    ```
-   Xác nhận đầu ra hiển thị `[OK]` cho cả `bge_m3_int8.onnx`, `visobert_tier1_int8.onnx`, và đã loại trừ FP32 weights + `.env`.
-4. Chạy upload thật lên Space:
+   Xác nhận đầu ra hiển thị `[OK]` cho cả `bge_m3_int8.onnx`, `visobert_tier1_int8.onnx`, và đã loại trừ FP32 weights + `.env` / `.env.*`.
+4. Chạy upload thật lên cả Model Hub và Space:
    ```bash
    python scripts/deploy_hf_space.py --repo-id <user>/<space>
    ```
-   Script sẽ tự động gom toàn bộ file runtime cần thiết, đặt `hf_space/app.py`, `hf_space/requirements.txt`, `hf_space/README.md` vào thư mục gốc của Space rồi đẩy lên bằng `HfApi.upload_folder`.
+   - Với lần redeploy chỉ sửa code (đã có trọng số trên Model Hub và không cần file ONNX cục bộ), thêm `--skip-models`:
+     ```bash
+     python scripts/deploy_hf_space.py --skip-models --repo-id <user>/<space>
+     ```
+   - Nếu tạo repo ở chế độ riêng tư (`--private`), nhớ khai báo Secret `HF_TOKEN` ở Bước 3 để Space có quyền tải Model repo.
 
 ---
 
@@ -286,7 +296,7 @@ Vào **Settings** của Space → mục **Variables and secrets**, thêm các gi
      -H "Content-Type: application/json" \
      -d '{
        "content": "Tai khoan Vietcombank cua quy khach sap bi khoa, vui long truy cap http://vcb-xacminh.xyz de cap nhat sinh trac hoc ngay.",
-       "check_type": "sms"
+       "check_type": "SMS"
      }'
    ```
 

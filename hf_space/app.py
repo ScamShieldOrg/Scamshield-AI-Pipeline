@@ -86,10 +86,17 @@ def _get_health_status() -> Dict[str, Any]:
     return res.model_dump() if hasattr(res, "model_dump") else dict(res)
 
 
+MAX_QUICK_TEST_CHARS = 10_000
+
+
 def _quick_tier1_test(text: str) -> Dict[str, Any]:
     cleaned = (text or "").strip()
     if not cleaned:
         return {"error": "Please enter a Vietnamese SMS or URL to test."}
+    if len(cleaned) > MAX_QUICK_TEST_CHARS:
+        return {
+            "error": f"Input exceeds maximum length of {MAX_QUICK_TEST_CHARS} characters (got {len(cleaned)}).",
+        }
     router = api_module.router_instance
     if router is None or getattr(router, "tier1_classifier", None) is None:
         return {

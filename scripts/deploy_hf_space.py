@@ -62,6 +62,10 @@ EXCLUDED_FILE_NAMES = {
     ".DS_Store",
 }
 
+EXCLUDED_REL_PATHS = {
+    "config/.gemini_models_cache.json",
+}
+
 EXCLUDED_SUFFIXES = {
     ".pyc",
     ".pyo",
@@ -73,11 +77,18 @@ EXCLUDED_PATH_PREFIXES = (
 )
 
 
+def _is_env_secret_file(filename: str) -> bool:
+    return filename == ".env" or (filename.startswith(".env.") and filename != ".env.example")
+
+
 def _is_excluded(rel_posix: str) -> bool:
     parts = rel_posix.split("/")
     if any(part in EXCLUDED_DIR_NAMES for part in parts):
         return True
-    if parts[-1] in EXCLUDED_FILE_NAMES:
+    if rel_posix in EXCLUDED_REL_PATHS:
+        return True
+    filename = parts[-1]
+    if filename in EXCLUDED_FILE_NAMES or _is_env_secret_file(filename):
         return True
     if any(rel_posix.endswith(suffix) for suffix in EXCLUDED_SUFFIXES):
         return True
@@ -137,6 +148,8 @@ def collect_model_manifest(repo_root: Path = REPO_ROOT) -> List[Tuple[Path, str]
 def verify_manifests(
     code_manifest: List[Tuple[Path, str]],
     model_manifest: List[Tuple[Path, str]],
+    *,
+    skip_models: bool = False,
 ) -> dict:
     code_paths = {dest for _, dest in code_manifest}
     model_paths = {dest for _, dest in model_manifest}
@@ -148,15 +161,15 @@ def verify_manifests(
 
     has_space_root = {"app.py", "requirements.txt", "README.md"}.issubset(code_paths)
     space_has_onnx = any(dest.endswith(".onnx") for dest in code_paths)
-    has_bge_int8 = "models/bge_m3_onnx_int8/bge_m3_int8.onnx" in model_paths
-    has_visobert_v4_int8 = "models/tier1_v4/visobert_tier1_int8.onnx" in model_paths
+    has_bge_int8 = True if skip_models else ("models/bge_m3_onnx_int8/bge_m3_int8.onnx" in model_paths)
+    has_visobert_v4_int8 = True if skip_models else ("models/tier1_v4/visobert_tier1_int8.onnx" in model_paths)
     has_legacy_visobert = any(dest.startswith("visobert_5runs_release/") for dest in all_paths)
     has_fp32_weights = any(
         dest.startswith("models/visobert_finetuned/")
         or Path(dest).name in {"visobert_classifier.onnx", "model.safetensors"}
         for dest in all_paths
     )
-    has_env = ".env" in all_basenames
+    has_env = any(_is_env_secret_file(name) for name in all_basenames)
 
     return {
         "code_count": len(code_manifest),
@@ -165,6 +178,7 @@ def verify_manifests(
         "model_count": len(model_manifest),
         "model_bytes": model_bytes,
         "model_mb": model_bytes / (1024 * 1024),
+        "skip_models": skip_models,
         "has_space_root": has_space_root,
         "space_has_onnx": space_has_onnx,
         "has_bge_int8": has_bge_int8,
@@ -189,18 +203,26 @@ def print_summary(
     dry_run: bool,
 ) -> None:
     mode = "DRY RUN" if dry_run else "DEPLOY"
+    skip_models = bool(checks.get("skip_models"))
     print(f"=== Hugging Face Space + Model Hub Staging ({mode}) ===")
     print(f"Target Space      : {space_repo_id} ({checks['code_count']} files, {checks['code_mb']:.2f} MB)")
-    print(f"Target Model Repo : {models_repo_id} ({checks['model_count']} files, {checks['model_mb']:.2f} MB)")
+    if skip_models:
+        print(f"Target Model Repo : {models_repo_id} (skipped via --skip-models)")
+    else:
+        print(f"Target Model Repo : {models_repo_id} ({checks['model_count']} files, {checks['model_mb']:.2f} MB)")
     print("")
     print("Asset & Exclusion Checks:")
     print(f"  [{'OK' if checks['has_space_root'] else 'FAIL'}] Space root files (app.py, requirements.txt, README.md) present")
     print(f"  [{'OK' if not checks['space_has_onnx'] else 'FAIL'}] Space repo has no heavy .onnx files (stays under 1 GB Space cap)")
-    print(f"  [{'OK' if checks['has_bge_int8'] else 'FAIL'}] models/bge_m3_onnx_int8/bge_m3_int8.onnx staged for Model repo")
-    print(f"  [{'OK' if checks['has_visobert_v4_int8'] else 'FAIL'}] models/tier1_v4/visobert_tier1_int8.onnx staged for Model repo")
+    if skip_models:
+        print("  [SKIP] models/bge_m3_onnx_int8/bge_m3_int8.onnx check skipped (--skip-models)")
+        print("  [SKIP] models/tier1_v4/visobert_tier1_int8.onnx check skipped (--skip-models)")
+    else:
+        print(f"  [{'OK' if checks['has_bge_int8'] else 'FAIL'}] models/bge_m3_onnx_int8/bge_m3_int8.onnx staged for Model repo")
+        print(f"  [{'OK' if checks['has_visobert_v4_int8'] else 'FAIL'}] models/tier1_v4/visobert_tier1_int8.onnx staged for Model repo")
     print(f"  [{'OK' if not checks['has_legacy_visobert'] else 'FAIL'}] legacy visobert_5runs_release/ excluded")
     print(f"  [{'OK' if not checks['has_fp32_weights'] else 'FAIL'}] FP32 weights (visobert_finetuned/*.onnx, *.safetensors) excluded")
-    print(f"  [{'OK' if not checks['has_env'] else 'FAIL'}] .env excluded")
+    print(f"  [{'OK' if not checks['has_env'] else 'FAIL'}] .env / .env.* excluded")
 
 
 def stage_to_directory(manifest: List[Tuple[Path, str]], target_dir: Path) -> None:
@@ -252,15 +274,15 @@ def main() -> int:
     models_repo_id = args.models_repo_id or _default_models_repo_id(args.repo_id)
 
     code_manifest = collect_code_manifest(REPO_ROOT)
-    model_manifest = collect_model_manifest(REPO_ROOT)
-    checks = verify_manifests(code_manifest, model_manifest)
+    model_manifest = [] if args.skip_models else collect_model_manifest(REPO_ROOT)
+    checks = verify_manifests(code_manifest, model_manifest, skip_models=args.skip_models)
     print_summary(args.repo_id, models_repo_id, code_manifest, model_manifest, checks, dry_run=args.dry_run)
 
     failed = (
         not checks["has_space_root"]
         or checks["space_has_onnx"]
-        or not checks["has_bge_int8"]
-        or not checks["has_visobert_v4_int8"]
+        or (not args.skip_models and not checks["has_bge_int8"])
+        or (not args.skip_models and not checks["has_visobert_v4_int8"])
         or checks["has_legacy_visobert"]
         or checks["has_fp32_weights"]
         or checks["has_env"]
