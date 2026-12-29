@@ -153,7 +153,7 @@ class ProviderHealth:
 
 
 class ProviderHealthMonitor:
-    """0-token background metadata prober for OpenRouter, Gemini, and shopAIKey."""
+    """0-token background metadata prober for OpenRouter and Gemini."""
 
     def __init__(self, council: "ForensicCouncil", timeout_seconds: float = 3.0):
         self._council = council
@@ -285,27 +285,6 @@ class ProviderHealthMonitor:
                         if isinstance(m, dict) and m.get("name")
                     }
                     entry = ProviderHealth(provider, "UP", time.time(), round(ms, 1), models, detail="ok")
-
-            elif provider in ("shopaikey", "vibi"):
-                key = self._council.openai_api_key or self._council.anthropic_api_key
-                if not key:
-                    return ProviderHealth("shopaikey", "DOWN", time.time(), detail="missing_key")
-                url = f"{self._council.vibi_base_url.rstrip('/')}/models"
-                resp = requests.get(
-                    url,
-                    headers={"Authorization": f"Bearer {key}"},
-                    timeout=self.timeout_seconds,
-                )
-                ms = (time.perf_counter() - t0) * 1000
-                if resp.status_code != 200:
-                    entry = ProviderHealth("shopaikey", "DOWN", time.time(), round(ms, 1), detail=f"HTTP {resp.status_code}")
-                else:
-                    models = {
-                        str(m.get("id", "")).lower()
-                        for m in resp.json().get("data", [])
-                        if isinstance(m, dict) and m.get("id")
-                    }
-                    entry = ProviderHealth("shopaikey", "UP", time.time(), round(ms, 1), models, detail="ok")
             else:
                 entry = ProviderHealth(provider, "UNKNOWN", time.time(), detail="unsupported")
         except Exception as exc:
@@ -320,12 +299,10 @@ class ProviderHealthMonitor:
         """Probe all configured providers concurrently (0 tokens)."""
         targets: List[str] = []
         for raw_p in self._council.provider_priority:
-            p = "shopaikey" if raw_p in ("shopaikey", "vibi") else raw_p
+            p = str(raw_p).strip().lower()
             if p == "openrouter" and self._council.openrouter_api_key:
                 targets.append(p)
             elif p == "gemini" and self._council.gemini_api_key:
-                targets.append(p)
-            elif p == "shopaikey" and (self._council.openai_api_key or self._council.anthropic_api_key):
                 targets.append(p)
         if not targets:
             return {}
@@ -375,34 +352,31 @@ class ForensicCouncil:
         self.config_path = config_path or os.path.join(base_dir, "config", "council_registry.yaml")
         self.config = self._load_config()
         self.specialists = self.config.get("specialists", {})
-        self.ablation_specialists = self.config.get("reference_5agent_ablation_specialists", {})
         self.active_roles = active_roles
         self.consensus_rules = self.config.get("consensus_rules", {})
         self.cb_cfg = self.config.get("circuit_breaker", {})
         self.sanitizer = MessagePIISanitizer()
         self.circuit_breaker = CircuitBreaker(
             failure_threshold=self.cb_cfg.get("failure_threshold", 3),
-            cooldown_seconds=self.cb_cfg.get("cooldown_seconds", 300),
+            cooldown_seconds=self.cb_cfg.get("cooldown_seconds", 60),
         )
 
-        # Execution timeouts & hedging policy
+        # Execution timeouts & hedging policy (defaults match council_registry.yaml)
         exec_policy = self.config.get("execution_policy", {})
-        self.timeout_per_agent_seconds = float(exec_policy.get("timeout_per_agent_seconds", 6.0))
-        self.overall_timeout_seconds = float(exec_policy.get("overall_timeout_seconds", 10.0))
-        self.hedge_delay_seconds = float(exec_policy.get("hedge_delay_seconds", 2.5))
+        self.timeout_per_agent_seconds = float(exec_policy.get("timeout_per_agent_seconds", 15.0))
+        self.overall_timeout_seconds = float(exec_policy.get("overall_timeout_seconds", 22.0))
+        self.hedge_enabled = bool(exec_policy.get("hedge_enabled", False))
+        self.hedge_delay_seconds = float(exec_policy.get("hedge_delay_seconds", 4.0))
         self.health_probe_interval_seconds = float(exec_policy.get("health_probe_interval_seconds", 60.0))
-        self.health_probe_timeout_seconds = float(exec_policy.get("health_probe_timeout_seconds", 3.0))
+        self.health_probe_timeout_seconds = float(exec_policy.get("health_probe_timeout_seconds", 6.0))
+        self.temperature_default = float(exec_policy.get("temperature_default", 0.1))
 
-        # API Keys & URLs
+        # API Keys & URLs (OpenRouter + Gemini only)
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY") or ""
         self.openrouter_base_url = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-        self.gemini_api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
-        self.groq_api_key = os.getenv("GROQ_API_KEY") or ""
-        self.openai_api_key = os.getenv("OPENAI_API_KEY") or ""
-        self.anthropic_api_key = os.getenv("ANTHROPIC_API_KEY") or ""
-        self.vibi_base_url = os.getenv("VIBI_BASE_URL", "https://api.shopaikey.com/v1")
+        self.gemini_api_key = os.getenv("GEMINI_API_KEY") or ""
         self.provider_priority: List[str] = exec_policy.get(
-            "provider_priority", ["openrouter", "gemini", "shopaikey"]
+            "provider_priority", ["openrouter", "gemini"]
         )
         self.health_monitor = ProviderHealthMonitor(
             self, timeout_seconds=self.health_probe_timeout_seconds
@@ -412,6 +386,11 @@ class ForensicCouncil:
             f"ForensicCouncil initialized with {len(self.specialists)} specialists. "
             f"Early-Exit = {self.config.get('council_metadata', {}).get('early_exit_enabled', True)}"
         )
+
+    @property
+    def council_version(self) -> str:
+        version = str(self.config.get("council_metadata", {}).get("version") or "2.0").strip()
+        return f"ForensicCouncil-v{version}"
 
     def start_background_probe(self):
         """Start background 0-token provider health probing."""
@@ -457,7 +436,7 @@ class ForensicCouncil:
             "contents": [{"parts": [{"text": prompt}]}],
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "generationConfig": {
-                "temperature": 0.1,
+                "temperature": self.temperature_default,
                 "responseMimeType": "application/json",
             }
         }
@@ -502,7 +481,7 @@ class ForensicCouncil:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
-            "temperature": 0.1,
+            "temperature": self.temperature_default,
             "max_tokens": 2048,
             "response_format": {"type": "json_object"},
             "stream": False,
@@ -539,130 +518,32 @@ class ForensicCouncil:
         return parsed
 
     def _has_any_remote_key(self) -> bool:
-        return bool(
-            self.openrouter_api_key
-            or self.gemini_api_key
-            or self.openai_api_key
-            or self.anthropic_api_key
-            or self.groq_api_key
-        )
+        return bool(self.openrouter_api_key or self.gemini_api_key)
 
     def _build_dispatch_plan(self, chain: List[str], *, ignore_health: bool = False) -> List[Tuple[str, str]]:
-        """Build ordered (provider, model) dispatch plan respecting provider_priority, health, and model order."""
+        """Build ordered (provider, model) dispatch plan across OpenRouter and Gemini."""
         plan: List[Tuple[str, str]] = []
         for raw_provider in self.provider_priority:
             provider = str(raw_provider).strip().lower()
-            canonical_provider = "shopaikey" if provider in ("shopaikey", "vibi") else provider
-            if not ignore_health and self.health_monitor.is_down(canonical_provider):
-                logger.info(f"Skipping provider '{canonical_provider}' (health probe marked DOWN).")
+            if not ignore_health and self.health_monitor.is_down(provider):
+                logger.info(f"Skipping provider '{provider}' (health probe marked DOWN).")
                 continue
-            if canonical_provider == "openrouter" and self.openrouter_api_key:
+            if provider == "openrouter" and self.openrouter_api_key:
                 for m in chain:
                     plan.append(("openrouter", m))
-            elif canonical_provider == "gemini" and self.gemini_api_key:
+            elif provider == "gemini" and self.gemini_api_key:
                 gemini_models = [m for m in chain if "gemini" in m.lower()]
                 if not gemini_models:
                     gemini_models = ["gemini-3.5-flash-lite"]
                 for m in gemini_models:
                     plan.append(("gemini", m))
-            elif canonical_provider == "shopaikey" and (self.openai_api_key or self.anthropic_api_key):
-                for m in chain:
-                    ml = m.lower()
-                    if any(tok in ml for tok in ("gpt", "sol", "deepseek", "claude")):
-                        plan.append(("shopaikey", m))
-            elif canonical_provider == "groq" and self.groq_api_key:
-                for m in chain:
-                    ml = m.lower()
-                    if any(tok in ml for tok in ("llama", "qwen", "mixtral", "groq")):
-                        plan.append(("groq", m))
         return plan
 
-    async def _call_vibi_api(self, model: str, prompt: str, system_prompt: str) -> Dict[str, Any]:
-        """Calls OpenAI-compatible proxy (api.shopaikey.com) for GPT, DeepSeek, and Claude models."""
-        key = self.openai_api_key if ("gpt" in model or "sol" in model or "deepseek" in model) else (self.anthropic_api_key or self.openai_api_key)
-        if not key:
-            raise ValueError("VIBI / OPENAI API KEY missing")
-
-        url = f"{self.vibi_base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.1,
-            "max_tokens": 1024,
-            "stream": False
-        }
-
-        loop = asyncio.get_event_loop()
-        req_timeout = max(1.0, float(self.timeout_per_agent_seconds))
-
-        def _sync_post():
-            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
-            try:
-                resp.raise_for_status()
-            except requests.HTTPError as exc:
-                detail = (getattr(resp, "text", "") or "").strip()[:300]
-                if detail:
-                    raise requests.HTTPError(f"{exc} | {detail}", response=resp) from exc
-                raise
-            return resp.json()
-
-        data = await loop.run_in_executor(None, _sync_post)
-        raw_text = data["choices"][0]["message"]["content"].strip()
-        if raw_text.startswith("```json"):
-            raw_text = raw_text.replace("```json", "").replace("```", "").strip()
-        elif raw_text.startswith("```"):
-            raw_text = raw_text.replace("```", "").strip()
-        try:
-            return json.loads(raw_text)
-        except Exception:
-            # Fallback regex parsing if JSON format is broken
-            vote = "SCAM" if "SCAM" in raw_text.upper() else "HAM"
-            return {"vote": vote, "confidence": 0.90, "analysis": raw_text[:200]}
-
-    async def _call_groq_api(self, model: str, prompt: str, system_prompt: str) -> Dict[str, Any]:
-        """Calls Groq OpenAI-compatible REST API asynchronously."""
-        if not self.groq_api_key:
-            raise ValueError("GROQ_API_KEY missing")
-
-        api_model = model
-        if "llama" in api_model:
-            api_model = "llama-3.3-70b-versatile"
-        elif "qwen" in api_model:
-            api_model = "qwen-2.5-72b-instruct"
-        elif "mixtral" in api_model:
-            api_model = "mixtral-8x7b-32768"
-
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.groq_api_key}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": api_model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.1,
-            "response_format": {"type": "json_object"}
-        }
-
-        loop = asyncio.get_event_loop()
-        def _sync_post():
-            resp = requests.post(url, headers=headers, json=payload, timeout=8.0)
-            resp.raise_for_status()
-            return resp.json()
-
-        data = await loop.run_in_executor(None, _sync_post)
-        raw_text = data["choices"][0]["message"]["content"].strip()
-        return json.loads(raw_text)
+    @staticmethod
+    def _resolve_model_chain(spec: Dict[str, Any]) -> List[str]:
+        primary = spec.get("primary_model")
+        fallbacks = spec.get("fallback_models") or []
+        return [m for m in [primary, *fallbacks] if m]
 
     async def _execute_agent(
         self,
@@ -718,11 +599,8 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
     "cited_chunk_ids": []
 }}"""
 
-        # Priority chain: primary maker model -> secondary checker model -> standby models
-        primary = spec.get("primary_maker_model") or spec.get("primary_model")
-        secondary = spec.get("secondary_checker_model")
-        raw_chain = [primary, secondary] + spec.get("standby_priority_chain", [])
-        chain = [m for m in raw_chain if m]
+        # Priority chain: primary_model -> fallback_models
+        chain = self._resolve_model_chain(spec)
         dispatch_plan = self._build_dispatch_plan(chain)
         last_error = ""
         api_calls_count = 0
@@ -730,8 +608,6 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         provider_callers = {
             "openrouter": self._call_openrouter_api,
             "gemini": self._call_gemini_api,
-            "shopaikey": self._call_vibi_api,
-            "groq": self._call_groq_api,
         }
 
         if not dispatch_plan and not self._has_any_remote_key():
@@ -825,9 +701,14 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                     _cancel_all_pending()
                     break
 
-                # Wait up to hedge_delay on the first attempt before launching a parallel hedge
+                # Wait up to hedge_delay on the first attempt only when hedging is explicitly enabled
                 wait_slice = remaining_time
-                can_hedge = (not hedge_launched) and len(pending) == 1 and bool(remaining_candidates)
+                can_hedge = (
+                    self.hedge_enabled
+                    and (not hedge_launched)
+                    and len(pending) == 1
+                    and bool(remaining_candidates)
+                )
                 if can_hedge:
                     wait_slice = min(remaining_time, hedge_delay)
 
@@ -958,19 +839,7 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         has_greed = any(w in msg_lower for w in ["trung thuong", "ctv", "kiem tien", "hoa hong", "qua tang"])
         has_teencode = any(w in msg_lower for w in ["t4i kh04n", "n9an h4n9", "l1nk", "x4c thuc", "vui l0ng"])
 
-        if role_key == "cyber_threat_url_inspector":
-            if has_url and not any(valid in msg_lower for valid in ["vietcombank.com.vn", "mbbank.com.vn", "techcombank.com.vn"]):
-                return {
-                    "vote": "SCAM-RISK", "scam_prob": 0.95, "confidence": 0.92, "risk_level": "CRITICAL",
-                    "key_cues": ["Tên miền lạ / không chính ngạch", "URL giả mạo"],
-                    "analysis": "Phát hiện liên kết ngoài hạ tầng ngân hàng chính thức, nguy cơ phishing cao."
-                }
-            return {
-                "vote": "LOW-RISK", "scam_prob": 0.10, "confidence": 0.90, "risk_level": "LOW",
-                "key_cues": ["Không có link độc hại"], "analysis": "Hạ tầng URL an toàn hoặc không chứa liên kết."
-            }
-
-        elif role_key == "cyber_financial_analyst":
+        if role_key == "cyber_financial_analyst":
             # Merged URL & Banking Protocol Inspection using shared trusted domain list
             from .deterministic_features import ALL_TRUSTED_DOMAINS
             is_scam_url = has_url and not any(valid in msg_lower for valid in ALL_TRUSTED_DOMAINS)
@@ -986,18 +855,6 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                 "key_cues": ["Giao thức tài chính an toàn"], "analysis": "Nội dung tuân thủ quy chuẩn thông báo giao dịch thông thường."
             }
 
-        elif role_key == "social_engineering_profiler":
-            if has_urgency or has_greed:
-                return {
-                    "vote": "SCAM-RISK", "scam_prob": 0.88, "confidence": 0.89, "risk_level": "HIGH",
-                    "key_cues": ["Tạo áp lực thời gian khẩn cấp", "Mồi chài tài chính"],
-                    "analysis": "Có dấu hiệu thao túng tâm lý sợ hãi bị khóa tài khoản hoặc bẫy việc làm ảo."
-                }
-            return {
-                "vote": "LOW-RISK", "scam_prob": 0.15, "confidence": 0.85, "risk_level": "LOW",
-                "key_cues": ["Văn phong trung tính"], "analysis": "Không ghi nhận áp lực tâm lý hay mồi chài bất thường."
-            }
-
         elif role_key == "psycholinguistic_slang_profiler":
             # Merged Social Engineering & Teencode Evasion Profiler
             if has_urgency or has_greed or has_teencode:
@@ -1009,30 +866,6 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
             return {
                 "vote": "LOW-RISK", "scam_prob": 0.12, "confidence": 0.88, "risk_level": "LOW",
                 "key_cues": ["Ngôn ngữ tự nhiên", "Không áp lực"], "analysis": "Ngữ pháp tiếng Việt tự nhiên, không ghi nhận đòn bẩy tâm lý hay từ khóa ngụy trang."
-            }
-
-        elif role_key == "vietnamese_teencode_analyst":
-            if has_teencode:
-                return {
-                    "vote": "SCAM-RISK", "scam_prob": 0.90, "confidence": 0.91, "risk_level": "HIGH",
-                    "key_cues": ["Cố ý thay thế ký tự số", "Ngôn ngữ teencode lách bộ lọc"],
-                    "analysis": "Phát hiện từ khóa bị cố tình ngụy trang nhằm vượt mặt hệ sinh thái lọc từ khóa viễn thông."
-                }
-            return {
-                "vote": "LOW-RISK", "scam_prob": 0.20, "confidence": 0.88, "risk_level": "LOW",
-                "key_cues": ["Ngôn ngữ chuẩn mực"], "analysis": "Ngữ pháp tiếng Việt tự nhiên, không có biến thể lách lọc."
-            }
-
-        elif role_key == "banking_protocol_verifier":
-            if has_bank and ("nhap ma" in msg_lower or "truy cap" in msg_lower or "cap nhat sinh trac" in msg_lower):
-                return {
-                    "vote": "SCAM-RISK", "scam_prob": 0.96, "confidence": 0.95, "risk_level": "CRITICAL",
-                    "key_cues": ["Vi phạm quy định NHNN", "Yêu cầu click link cập nhật thông tin"],
-                    "analysis": "Theo Quyết định 2345/QĐ-NHNN, ngân hàng không bao giờ yêu cầu click link tin nhắn để cập nhật thông tin hay sinh trắc học."
-                }
-            return {
-                "vote": "LOW-RISK", "scam_prob": 0.12, "confidence": 0.90, "risk_level": "LOW",
-                "key_cues": ["Đúng định dạng thông báo"], "analysis": "Nội dung phù hợp quy trình thông báo biến động số dư hoặc OTP tiêu chuẩn."
             }
 
         elif role_key == "public_defender_advocate":
@@ -1070,11 +903,10 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
 
         task_to_role: Dict[asyncio.Task, Tuple[str, Dict[str, Any]]] = {}
         roles_to_run = active_roles or self.active_roles or list(self.specialists.keys())
-        all_specs = {**self.ablation_specialists, **self.specialists}
 
         for key in roles_to_run:
-            if key in all_specs:
-                spec = all_specs[key]
+            if key in self.specialists:
+                spec = self.specialists[key]
                 task = asyncio.create_task(self._execute_agent(
                     key, spec, sanitized_msg, url_evidence=url_evidence, rag_evidence=rag_evidence,
                 ))
@@ -1352,11 +1184,16 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         }
 
     def evaluate_sync(self, message: str, active_roles: Optional[List[str]] = None,
-                      *, url_evidence: Optional[List[Dict[str, Any]]] = None,
+                      *, sanitize_pii: bool = True,
+                      url_evidence: Optional[List[Dict[str, Any]]] = None,
                       rag_evidence: str = "") -> Dict[str, Any]:
         """Synchronous wrapper for integration with standard pipelines."""
         return asyncio.run(self.evaluate_council(
-            message, active_roles=active_roles, url_evidence=url_evidence, rag_evidence=rag_evidence,
+            message,
+            active_roles=active_roles,
+            sanitize_pii=sanitize_pii,
+            url_evidence=url_evidence,
+            rag_evidence=rag_evidence,
         ))
 
 

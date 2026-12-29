@@ -52,5 +52,8 @@ data/phishtank_online_valid.csv.gz
 *.sqlite
 *.sqlite3
 
+# Generated runtime caches
+config/.gemini_models_cache.json
+
 # Local AVD mock audio samples & call prototype scratch (never commit)
 proto_voice/
