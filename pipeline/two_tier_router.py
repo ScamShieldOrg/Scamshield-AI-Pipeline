@@ -43,6 +43,43 @@ SYSTEM_PROMPT_TIER_2_VERSION = "tier2-fallback-v1.1"
 COUNCIL_PROMPT_VERSION = "forensic-council-v1.1"
 
 
+def _has_strong_non_rag_consensus(
+    council_res: Dict[str, Any],
+    final_label: str,
+    *,
+    url_threat_match: bool = False,
+) -> bool:
+    """Return True when live Council specialists or verified URL threat signals strongly support the verdict without RAG."""
+    if final_label == "UNKNOWN" or council_res.get("degraded_fallback"):
+        return False
+    if url_threat_match:
+        return True
+
+    raw_votes = council_res.get("specialist_votes")
+    if isinstance(raw_votes, dict):
+        votes = [(k, v) for k, v in raw_votes.items() if isinstance(v, dict)]
+    elif isinstance(raw_votes, list):
+        votes = [(str(v.get("role_key") or i), v) for i, v in enumerate(raw_votes) if isinstance(v, dict)]
+    else:
+        return False
+
+    live_votes = [(k, v) for k, v in votes if v.get("status") != "DEGRADED_FALLBACK"]
+    if len(live_votes) >= 2 and all(v.get("vote") == final_label for _, v in live_votes):
+        return True
+
+    investigators = [
+        v for k, v in live_votes
+        if k in {"cyber_financial_analyst", "psycholinguistic_slang_profiler"}
+        or v.get("role_id") in {"ROLE_CYBER_BANK", "ROLE_PSYCHO_TEENCODE"}
+    ]
+    if len(investigators) == 2 and all(v.get("vote") == final_label for v in investigators):
+        if final_label == "SCAM-RISK":
+            return all(float(v.get("scam_prob", 0.0)) >= 0.75 for v in investigators)
+        if final_label == "LOW-RISK":
+            return all(float(v.get("scam_prob", 1.0)) <= 0.25 for v in investigators)
+    return False
+
+
 def _enforce_rag_grounding(
     rag_chunks: List[Dict[str, Any]],
     rag_prompt: str,
@@ -51,10 +88,21 @@ def _enforce_rag_grounding(
     risk_level: str,
     explanation: str,
     specialist_votes: Optional[Dict[str, Any]] = None,
+    *,
+    strong_non_rag_consensus: bool = False,
 ) -> tuple[str, str, str, str]:
-    """Reject ungrounded specialist claims and downgrade ungrounded verdicts to UNKNOWN."""
+    """Verify RAG citations; preserve strong Council/URL consensus as UNGROUNDED_ADVISORY instead of downgrading to UNKNOWN."""
     if not rag_chunks:
         return final_label, risk_level, explanation, "NO_RAG_EVIDENCE"
+
+    if not cited_chunk_ids and strong_non_rag_consensus:
+        if isinstance(specialist_votes, dict):
+            for vote in specialist_votes.values():
+                if not isinstance(vote, dict):
+                    continue
+                vote["cited_chunk_ids"] = []
+                vote["grounding_status"] = "UNGROUNDED_ADVISORY"
+        return final_label, risk_level, explanation, "UNGROUNDED_ADVISORY"
 
     if isinstance(specialist_votes, dict):
         for vote in specialist_votes.values():
@@ -383,6 +431,7 @@ class TwoTierRouter:
             "tier1_summary": tier1_summary,
             "t1_confidence": t1_confidence,
             "url_conflict": url_conflict,
+            "url_threat_match": url_threat_match,
             "tier2_url_evidence": tier2_url_evidence,
             "fallback_trigger": fallback_trigger,
         })
@@ -628,12 +677,18 @@ class TwoTierRouter:
         rag_meta: Dict[str, Any],
         rag_prompt: str,
         council_res: Dict[str, Any],
+        url_threat_match: bool = False,
     ) -> Dict[str, Any]:
         routing_reason = (
             f"Tầng 1 phân vân ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%), rơi vào vùng rủi ro bỏ sót lừa đảo (FNR). "
             f"Kích hoạt Tầng 2 (Consolidated 3-Agent Forensic Council) với cơ chế Early-Exit và phản biện chống Alarm Fatigue."
         )
         cited_ids = filter_cited_chunk_ids(council_res.get("cited_chunk_ids"), rag_prompt)
+        strong_consensus = _has_strong_non_rag_consensus(
+            council_res,
+            council_res["final_label"],
+            url_threat_match=url_threat_match,
+        )
         c_label, c_risk, c_explanation, grounding_status = _enforce_rag_grounding(
             rag_chunks=rag_chunks,
             rag_prompt=rag_prompt,
@@ -642,6 +697,7 @@ class TwoTierRouter:
             risk_level=council_res["risk_level"],
             explanation=council_res["unified_rationale"],
             specialist_votes=council_res.get("specialist_votes"),
+            strong_non_rag_consensus=strong_consensus,
         )
         model_name = f"ForensicCouncil-v1.1 ({'EarlyExit' if council_res['early_exit_triggered'] else 'FullPanel'})"
         rag_meta["retrieved_chunk_ids"] = [c["chunk_id"] for c in rag_chunks if "chunk_id" in c]
@@ -695,6 +751,7 @@ class TwoTierRouter:
         tier1_summary: Dict[str, Any],
         t1_confidence: float,
         url_conflict: bool,
+        url_threat_match: bool = False,
         tier2_url_evidence: List[Dict[str, Any]],
         fallback_trigger: str,
     ) -> Dict[str, Any]:
@@ -719,6 +776,7 @@ class TwoTierRouter:
                     rag_meta=rag_meta,
                     rag_prompt=rag_prompt,
                     council_res=council_res,
+                    url_threat_match=url_threat_match,
                 )
             except Exception as e:
                 logger.error(f"Forensic Council execution failed: {e}. Falling back to single LLM registry.")
@@ -745,6 +803,7 @@ class TwoTierRouter:
         tier1_summary: Dict[str, Any],
         t1_confidence: float,
         url_conflict: bool,
+        url_threat_match: bool = False,
         tier2_url_evidence: List[Dict[str, Any]],
         fallback_trigger: str,
     ) -> Dict[str, Any]:
@@ -771,6 +830,7 @@ class TwoTierRouter:
                     rag_meta=rag_meta,
                     rag_prompt=rag_prompt,
                     council_res=council_res,
+                    url_threat_match=url_threat_match,
                 )
             except Exception as e:
                 logger.error(f"Forensic Council async execution failed: {e}. Falling back to single LLM registry.")

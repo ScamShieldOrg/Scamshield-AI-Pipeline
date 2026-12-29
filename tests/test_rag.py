@@ -285,7 +285,7 @@ def test_council_rejects_ungrounded_specialist_rationale():
 
 
 def test_remote_embedder_posts_texts_with_bearer_and_validates_dims(monkeypatch):
-    captured = {}
+    captured = []
 
     class FakeResponse:
         def raise_for_status(self):
@@ -294,21 +294,201 @@ def test_remote_embedder_posts_texts_with_bearer_and_validates_dims(monkeypatch)
         def json(self):
             return {"vectors": [[0.5] + [0.0] * 1023]}
 
-    def fake_post(url, json, headers, timeout):
-        captured["url"] = url
-        captured["json"] = json
-        captured["headers"] = headers
-        captured["timeout"] = timeout
+    def fake_post(self, url, json, headers, timeout):
+        captured.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
         return FakeResponse()
 
-    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr("httpx.Client.post", fake_post)
     embedder = RemoteBgeM3Embedder("https://demo.ngrok-free.app/embed", token="secret-tok")
-    vectors = embedder.encode(["tin nhắn mẫu"])
-    assert len(vectors) == 1
-    assert len(vectors[0]) == 1024
-    assert captured["url"] == "https://demo.ngrok-free.app/embed"
-    assert captured["json"] == {"texts": ["tin nhắn mẫu"]}
-    assert captured["headers"]["Authorization"] == "Bearer secret-tok"
+    try:
+        vectors = embedder.encode(["tin nhắn mẫu"])
+        assert len(vectors) == 1
+        assert len(vectors[0]) == 1024
+        assert captured[0]["url"] == "https://demo.ngrok-free.app/embed"
+        assert captured[0]["json"] == {"texts": ["tin nhắn mẫu"]}
+        assert captured[0]["headers"]["Authorization"] == "Bearer secret-tok"
+        assert captured[0]["timeout"] == 3.0
+
+        embedder.encode(["chunk ingestion"], priority="ingestion")
+        assert captured[1]["timeout"] == 20.0
+    finally:
+        embedder.close()
+
+
+def test_inference_priority_gate_preempts_queued_ingestion():
+    import threading
+    import time
+    from pipeline.rag import _InferencePriorityGate
+
+    gate = _InferencePriorityGate()
+    order = []
+    started = threading.Event()
+    release_first = threading.Event()
+
+    def first_ingestion():
+        with gate.acquire(priority="ingestion"):
+            order.append("ingest-1")
+            started.set()
+            release_first.wait(timeout=2.0)
+
+    def second_ingestion():
+        started.wait(timeout=2.0)
+        with gate.acquire(priority="ingestion"):
+            order.append("ingest-2")
+
+    def realtime_inference():
+        started.wait(timeout=2.0)
+        time.sleep(0.03)
+        with gate.acquire(priority="inference"):
+            order.append("inference")
+
+    t1 = threading.Thread(target=first_ingestion)
+    t2 = threading.Thread(target=second_ingestion)
+    t3 = threading.Thread(target=realtime_inference)
+    t1.start()
+    t2.start()
+    t3.start()
+    time.sleep(0.08)
+    release_first.set()
+    for t in (t1, t2, t3):
+        t.join(timeout=2.0)
+
+    assert order == ["ingest-1", "inference", "ingest-2"]
+
+
+def test_hybrid_retrieval_boosts_borderline_dense_and_falls_back_without_pg_trgm(monkeypatch, tmp_path):
+    calibration = tmp_path / "threshold.json"
+    calibration.write_text(json.dumps({"embedding_model": MODEL_NAME, "embedding_version": MODEL_REVISION,
+                                       "similarity_threshold": 0.80, "calibration_precision": 1.0,
+                                       "holdout": {"precision": 1.0, "accepted": 2},
+                                       "sample_count": 20}), encoding="utf-8")
+    cur = MagicMock()
+    # Chunk 10: dense 0.74 (>= 0.68 floor) + lexical 1.0 -> hybrid 0.805 >= 0.80 -> ACCEPTED
+    # Chunk 11: dense 0.50 (< 0.68 floor) + lexical 1.0 -> REJECTED (precision guard)
+    cur.fetchall.return_value = [
+        (10, "Nguồn Hybrid", "https://example.org/h", "Cảnh báo sinh trắc học QĐ 2345", 0.74, "hash-h", 1.0),
+        (11, "Nguồn Nhiễu", "https://example.org/n", "Từ khóa trùng nhưng sai ngữ nghĩa", 0.50, "hash-n", 1.0),
+    ]
+    conn = MagicMock()
+    conn.__enter__.return_value.cursor.return_value.__enter__.return_value = cur
+    monkeypatch.setattr("pipeline.rag.get_connection", lambda *args, **kwargs: conn)
+
+    chunks, meta = RagRetriever(FakeEmbedder(), threshold_path=calibration).retrieve("cập nhật sinh trắc học 2345")
+    assert [c["chunk_id"] for c in chunks] == [10]
+    assert meta["status"] == "USED"
+    assert meta["retrieval_method"] == "BGE_M3_HYBRID_TRGM"
+    assert chunks[0]["similarity"] == 0.805
+
+    # Fallback when pg_trgm extension is missing
+    class UndefinedFunction(Exception):
+        pass
+
+    fallback_cur = MagicMock()
+    fallback_cur.execute.side_effect = [UndefinedFunction("function word_similarity does not exist"), None]
+    fallback_cur.fetchall.return_value = [
+        (12, "Nguồn Dense", "https://example.org/d", "Chứng cứ dense", 0.88, "hash-d"),
+    ]
+    fallback_conn = MagicMock()
+    fallback_conn.__enter__.return_value.cursor.return_value.__enter__.return_value = fallback_cur
+    monkeypatch.setattr("pipeline.rag.get_connection", lambda *args, **kwargs: fallback_conn)
+
+    fb_chunks, fb_meta = RagRetriever(FakeEmbedder(), threshold_path=calibration).retrieve("cập nhật sinh trắc học")
+    assert [c["chunk_id"] for c in fb_chunks] == [12]
+    assert fb_meta["retrieval_method"] == "BGE_M3_DENSE_COSINE"
+
+
+def test_approved_cases_corpus_matches_ingestor_schema():
+    from pipeline.rag_ingestion import CASES_DIR
+
+    files = sorted(CASES_DIR.glob("*.json"))
+    assert len(files) >= 8
+    labels = set()
+    for path in files:
+        case = json.loads(path.read_text(encoding="utf-8"))
+        assert case["review_status"] == "VERIFIED"
+        assert case["case_label"] in {"SCAM", "HAM"}
+        assert len(case["title"].strip()) >= 10
+        assert len(case["text"].strip()) >= 100
+        assert case["source_url"].startswith("https://")
+        labels.add(case["case_label"])
+    assert labels == {"SCAM", "HAM"}
+
+
+def test_council_strong_consensus_without_rag_citation_sets_advisory_and_allows_cache():
+    from pipeline.tier2_cache import Tier2CacheManager
+
+    cache = MagicMock(spec=Tier2CacheManager)
+    cache.lookup.return_value = None
+    cache.lookup_memory.return_value = None
+    cache.acquire_inflight.return_value = ("k-adv", True, MagicMock())
+
+    router = TwoTierRouter.__new__(TwoTierRouter)
+    router.tau = 0.90
+    router.use_council = True
+    router.cache_manager = cache
+    router.tier1_classifier = MagicMock()
+    router.tier1_classifier.predict.return_value = {
+        "label": "SCAM", "class_id": 1, "confidence": 0.62, "calibrated_scam_prob": 0.62, "latency_ms": 1,
+    }
+    router.url_signals = MagicMock()
+    router.url_signals.analyze.return_value = {"known_threat_match": False, "signals": []}
+    router.rag_retriever = MagicMock()
+    router.rag_retriever.retrieve.return_value = (
+        [{"chunk_id": 7, "title": "Nguồn", "source_url": "https://example.org", "text": "Bằng chứng tham khảo"}],
+        {"status": "USED", "sources": [{"chunk_id": 7}]},
+    )
+    router.council = MagicMock(
+        council_version="ForensicCouncil-v2.0",
+        consensus_rules={"scam_risk_threshold": 0.60, "low_risk_threshold": 0.40},
+    )
+    router.council.evaluate_sync.return_value = {
+        "final_label": "SCAM-RISK",
+        "consensus_scam_prob": 0.91,
+        "risk_level": "CRITICAL",
+        "unified_rationale": "Cả 3 chuyên gia đồng thuận lừa đảo rõ ràng.",
+        "early_exit_triggered": False,
+        "defender_intervened": False,
+        "degraded_fallback": False,
+        "total_latency_ms": 12.0,
+        "estimated_council_cost_usd": 0.001,
+        "cited_chunk_ids": [],
+        "specialist_votes": {
+            "cyber_financial_analyst": {"role_id": "ROLE_CYBER_BANK", "status": "SUCCESS", "vote": "SCAM-RISK", "scam_prob": 0.95, "analysis": "Tên miền giả", "cited_chunk_ids": []},
+            "psycholinguistic_slang_profiler": {"role_id": "ROLE_PSYCHO_TEENCODE", "status": "SUCCESS", "vote": "SCAM-RISK", "scam_prob": 0.90, "analysis": "Ép thời gian 24h", "cited_chunk_ids": []},
+            "public_defender_advocate": {"role_id": "ROLE_DEFENDER", "status": "SUCCESS", "vote": "SCAM-RISK", "scam_prob": 0.88, "analysis": "Không có bằng chứng hợp lệ", "cited_chunk_ids": []},
+        },
+    }
+
+    res = router.classify("Vietcombank: tai khoan bi khoa, truy cap https://vcb-fake.xyz")
+    assert res["final_label"] == "SCAM-RISK"
+    assert res["tier2_telemetry"]["grounding_status"] == "UNGROUNDED_ADVISORY"
+    assert res["tier2_telemetry"]["specialist_votes"]["cyber_financial_analyst"]["grounding_status"] == "UNGROUNDED_ADVISORY"
+    assert "Tên miền giả" in res["tier2_telemetry"]["specialist_votes"]["cyber_financial_analyst"]["analysis"]
+    assert cache.store.call_count == 1
+
+    # Weak / split council without RAG citations must still downgrade to UNKNOWN and NOT cache
+    cache.store.reset_mock()
+    router.council.evaluate_sync.return_value = {
+        "final_label": "SCAM-RISK",
+        "consensus_scam_prob": 0.61,
+        "risk_level": "HIGH",
+        "unified_rationale": "Phiếu phân vân 1-1.",
+        "early_exit_triggered": False,
+        "defender_intervened": False,
+        "degraded_fallback": False,
+        "total_latency_ms": 12.0,
+        "estimated_council_cost_usd": 0.001,
+        "cited_chunk_ids": [],
+        "specialist_votes": {
+            "cyber_financial_analyst": {"role_id": "ROLE_CYBER_BANK", "status": "SUCCESS", "vote": "SCAM-RISK", "scam_prob": 0.65, "analysis": "Hơi lạ", "cited_chunk_ids": []},
+            "psycholinguistic_slang_profiler": {"role_id": "ROLE_PSYCHO_TEENCODE", "status": "SUCCESS", "vote": "LOW-RISK", "scam_prob": 0.35, "analysis": "Bình thường", "cited_chunk_ids": []},
+            "public_defender_advocate": {"role_id": "ROLE_DEFENDER", "status": "SUCCESS", "vote": "UNKNOWN", "scam_prob": 0.50, "analysis": "Chưa rõ", "cited_chunk_ids": []},
+        },
+    }
+    weak_res = router.classify("Tin nhan mo ho khong ro rang")
+    assert weak_res["final_label"] == "UNKNOWN"
+    assert weak_res["tier2_telemetry"]["grounding_status"] == "UNGROUNDED_DOWNGRADED"
+    assert cache.store.call_count == 0
 
 
 def test_startup_uses_remote_embedder_when_url_configured(monkeypatch):
