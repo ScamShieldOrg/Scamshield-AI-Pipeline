@@ -75,7 +75,8 @@ class RagIngestor:
         return text[:100_000]
 
     def _ingest_document(self, *, source_key: str, title: str, text: str,
-                         source_type: str, source_url: str | None, case_label: str | None = None):
+                         source_type: str, source_url: str | None, case_label: str | None = None,
+                         source_name: str | None = None, category_code: str | None = None):
         text = normalize_tier2_input(text).message
         content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         logical_key = hashlib.sha256(source_key.encode("utf-8")).hexdigest()[:24]
@@ -93,6 +94,16 @@ class RagIngestor:
                     return
         vectors = self.embedder.encode(chunks)
         now = _now()
+        resolved_source_name = (
+            (source_name.strip() if isinstance(source_name, str) and source_name.strip() else None)
+            or (urlsplit(source_url).hostname if source_url else None)
+            or "approved_case"
+        )[:255]
+        resolved_category = (
+            category_code.strip()[:50]
+            if isinstance(category_code, str) and category_code.strip()
+            else None
+        )
         with psycopg.connect(self.database_url, connect_timeout=5) as conn:
             with conn.cursor() as cur:
                 cur.execute("UPDATE rag_documents SET is_active = false, updated_at = %s WHERE document_key LIKE %s AND is_active = true",
@@ -100,14 +111,14 @@ class RagIngestor:
                 cur.execute(
                     """INSERT INTO rag_documents
                        (document_key, title, source_type, source_name, source_url, source_version,
-                        language_code, case_label, review_status, is_active, content_hash,
+                        language_code, category_code, case_label, review_status, is_active, content_hash,
                         effective_at, expires_at, ingested_at, reviewed_at, created_at, updated_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,'vi',%s,'VERIFIED',true,%s,%s,%s,%s,%s,%s,%s)
+                       VALUES (%s,%s,%s,%s,%s,%s,'vi',%s,%s,'VERIFIED',true,%s,%s,%s,%s,%s,%s,%s)
                        ON CONFLICT (document_key) DO UPDATE SET is_active = true,
                            expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at
                        RETURNING id""",
-                    (document_key, title, source_type, urlsplit(source_url).hostname if source_url else "approved_case",
-                     source_url, content_hash[:24], case_label, content_hash, now,
+                    (document_key, title, source_type, resolved_source_name,
+                     source_url, content_hash[:24], resolved_category, case_label, content_hash, now,
                      now + timedelta(days=7) if source_type == "OFFICIAL_WEB" else None,
                      now, now, now, now),
                 )
