@@ -39,7 +39,7 @@ class MessagePIISanitizer:
 
     # 2. Bank Account / Debit / Credit Card: preceded by context keywords
     ACCOUNT_KEYWORD_PATTERN = re.compile(
-        r"(?i)\b(?:stk|số\s*tài\s*khoản|so\s*tai\s*khoan|tài\s*khoản|tai\s*khoan|tk\s*ngân\s*hàng|tk\s*ngan\s*hang|so\s*tk|card|số\s*thẻ|so\s*the)\s*[:#\-]?\s*(\d{8,19})\b"
+        r"(?i)\b(?:stk|số\s*tài\s*khoản|so\s*tai\s*khoan|tài\s*khoản|tai\s*khoan|tk\s*ngân\s*hàng|tk\s*ngan\s*hang|so\s*tk|tk|card|số\s*thẻ|so\s*the)\s*[:#\-]?\s*(\d{8,19})\b"
     )
 
     # 3. OTP verification code: 4-8 digits preceded by OTP keywords (accented and unaccented)
@@ -130,3 +130,11 @@ class MessagePIISanitizer:
             sanitized = self.PHONE_PATTERN.sub(_rep_phone, sanitized)
 
         return sanitized, manifest
+
+
+_DEFAULT_SANITIZER = MessagePIISanitizer()
+
+
+def sanitize_pii(text: str) -> Tuple[str, Dict[str, List[str]]]:
+    """Sanitize PII using the shared default MessagePIISanitizer instance."""
+    return _DEFAULT_SANITIZER.sanitize(text)

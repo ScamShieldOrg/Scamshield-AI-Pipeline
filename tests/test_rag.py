@@ -72,6 +72,43 @@ def test_missing_calibration_never_embeds(tmp_path):
     assert embedder.calls == []
 
 
+def test_calibrated_threshold_caches_by_mtime_and_invalidates_on_change(monkeypatch, tmp_path):
+    from pipeline.rag import _calibrated_threshold, _THRESHOLD_CACHE
+
+    _THRESHOLD_CACHE.clear()
+    calibration = tmp_path / "threshold.json"
+    payload = {
+        "embedding_model": MODEL_NAME,
+        "embedding_version": MODEL_REVISION,
+        "similarity_threshold": 0.81,
+        "calibration_precision": 1.0,
+        "holdout": {"precision": 1.0, "accepted": 2},
+        "sample_count": 20,
+    }
+    calibration.write_text(json.dumps(payload), encoding="utf-8")
+
+    read_calls = 0
+    original_read_text = type(calibration).read_text
+
+    def counting_read_text(self, *args, **kwargs):
+        nonlocal read_calls
+        if self == calibration:
+            read_calls += 1
+        return original_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(calibration), "read_text", counting_read_text)
+
+    assert _calibrated_threshold(calibration, MODEL_NAME, MODEL_REVISION) == 0.81
+    assert _calibrated_threshold(calibration, MODEL_NAME, MODEL_REVISION) == 0.81
+    assert read_calls == 1
+
+    # Rewrite with different size/mtime -> must re-read and reflect new value
+    payload["similarity_threshold"] = 0.855
+    calibration.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    assert _calibrated_threshold(calibration, MODEL_NAME, MODEL_REVISION) == 0.855
+    assert read_calls == 2
+
+
 def test_retrieval_uses_only_thresholded_unique_chunks(monkeypatch, tmp_path):
     calibration = tmp_path / "threshold.json"
     calibration.write_text(json.dumps({"embedding_model": MODEL_NAME, "embedding_version": MODEL_REVISION,

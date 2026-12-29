@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 import psycopg
 
-from .pii_masking import mask_pii
+from .pii_sanitizer import sanitize_pii
 
 LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,7 +60,7 @@ def normalize_tier2_input(message: str) -> Tier2Input:
         except ValueError:
             return "[URL_REDACTED]" + suffix
     normalized = re.sub(r"https?://[^\s<>\"']+", host_only, normalized, flags=re.IGNORECASE)
-    sanitized, entities = mask_pii(normalized)
+    sanitized, entities = sanitize_pii(normalized)
     return Tier2Input(sanitized, any(bool(values) for values in entities.values()))
 
 
@@ -141,19 +141,42 @@ class RemoteBgeM3Embedder:
         return vectors
 
 
+_THRESHOLD_CACHE_LOCK = threading.Lock()
+_THRESHOLD_CACHE: dict[tuple[str, int, int, str, str], float | None] = {}
+
+
 def _calibrated_threshold(path: Path, model_name: str, revision: str) -> float | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
     if not path.is_file():
         return None
+
+    cache_key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size, model_name, revision)
+    with _THRESHOLD_CACHE_LOCK:
+        if cache_key in _THRESHOLD_CACHE:
+            return _THRESHOLD_CACHE[cache_key]
+
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("embedding_model") != model_name or data.get("embedding_version") != revision:
-        return None
-    if (data.get("calibration_precision", 0) < 0.95
-            or data.get("holdout", {}).get("precision", 0) < 0.95
-            or data.get("holdout", {}).get("accepted", 0) < 1
-            or data.get("sample_count", 0) < 20):
-        return None
-    threshold = data.get("similarity_threshold")
-    return float(threshold) if isinstance(threshold, (int, float)) and -1 <= threshold <= 1 else None
+    result: float | None = None
+    if (
+        data.get("embedding_model") == model_name
+        and data.get("embedding_version") == revision
+        and data.get("calibration_precision", 0) >= 0.95
+        and data.get("holdout", {}).get("precision", 0) >= 0.95
+        and data.get("holdout", {}).get("accepted", 0) >= 1
+        and data.get("sample_count", 0) >= 20
+    ):
+        threshold = data.get("similarity_threshold")
+        if isinstance(threshold, (int, float)) and -1 <= threshold <= 1:
+            result = float(threshold)
+
+    with _THRESHOLD_CACHE_LOCK:
+        if len(_THRESHOLD_CACHE) >= 32:
+            _THRESHOLD_CACHE.clear()
+        _THRESHOLD_CACHE[cache_key] = result
+    return result
 
 
 def format_rag_evidence(chunks: list[dict[str, Any]]) -> str:

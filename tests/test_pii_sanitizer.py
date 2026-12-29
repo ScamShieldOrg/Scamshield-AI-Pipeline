@@ -41,5 +41,22 @@ class TestMessagePIISanitizer(unittest.TestCase):
         self.assertNotIn("500,000 VND", clean)
         self.assertIn("[BALANCE_REDACTED]", clean)
 
+    def test_preserve_urls_and_mask_short_tk_alias(self):
+        msg = "Truy cap https://vietcombank-login.xyz/vcb va chuyen vao tk 1903456789012 hoac goi 0912345678."
+        clean, manifest = self.sanitizer.sanitize(msg)
+        self.assertIn("https://vietcombank-login.xyz/vcb", clean)
+        self.assertIn("[ACCOUNT_REDACTED]", clean)
+        self.assertIn("[PHONE_REDACTED]", clean)
+        self.assertNotIn("1903456789012", clean)
+        self.assertNotIn("0912345678", clean)
+        self.assertEqual(len(manifest["account"]), 1)
+        self.assertEqual(len(manifest["phone"]), 1)
+
+    def test_clean_message_unchanged(self):
+        msg = "Vietcombank tran trong thong bao chuong trinh tri an khach hang nam 2026."
+        clean, manifest = self.sanitizer.sanitize(msg)
+        self.assertEqual(clean, msg)
+        self.assertFalse(any(manifest.values()))
+
 if __name__ == "__main__":
     unittest.main()
