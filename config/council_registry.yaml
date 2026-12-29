@@ -23,7 +23,7 @@ execution_policy:
   overall_timeout_seconds: 22.0
   hedge_delay_seconds: 4.0
   health_probe_interval_seconds: 60.0
-  health_probe_timeout_seconds: 3.0
+  health_probe_timeout_seconds: 6.0
   temperature_default: 0.1
   provider_priority:
     - "openrouter"
