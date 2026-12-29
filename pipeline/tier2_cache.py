@@ -15,6 +15,7 @@ Description:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -25,8 +26,10 @@ import threading
 import unicodedata
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
+
+from .db_pool import get_connection
 
 logger = logging.getLogger("ScamShield.Tier2Cache")
 
@@ -143,6 +146,7 @@ class Tier2CacheManager:
         self.max_memory_entries = max(1, int(max_memory_entries))
         self._memory_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._inflight: Dict[str, threading.Event] = {}
+        self._async_inflight: Dict[tuple[int, str], asyncio.Event] = {}
         self._lock = threading.Lock()
 
     def _put_memory_locked(self, key: str, entry: Dict[str, Any], now: datetime) -> None:
@@ -194,6 +198,31 @@ class Tier2CacheManager:
         """Signal all waiting followers and clear the in-flight entry."""
         with self._lock:
             event = self._inflight.pop(key, None)
+        if event is not None:
+            event.set()
+
+    def acquire_inflight_async(
+        self,
+        input_type: str,
+        content: str,
+        model_version: str = DEFAULT_MODEL_VERSION,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        policy_version: str = DEFAULT_POLICY_VERSION,
+    ) -> tuple[tuple[int, str], bool, asyncio.Event]:
+        """Event-loop-native single-flight coordinator (0 worker threads for waiting followers)."""
+        loop_id = id(asyncio.get_running_loop())
+        key = self.build_key(input_type, content, model_version, prompt_version, policy_version)
+        token = (loop_id, key)
+        existing = self._async_inflight.get(token)
+        if existing is not None:
+            return token, False, existing
+        event = asyncio.Event()
+        self._async_inflight[token] = event
+        return token, True, event
+
+    def release_inflight_async(self, token: tuple[int, str]) -> None:
+        """Wake all async followers awaiting the same cache key."""
+        event = self._async_inflight.pop(token, None)
         if event is not None:
             event.set()
 
@@ -256,10 +285,9 @@ class Tier2CacheManager:
         key = self._cache_key(input_type, exact_h, model_version, prompt_version, policy_version)
         now = self._now()
 
-        # 2. Check Postgres DB if available
+        # 2. Check Postgres DB via shared connection pool
         try:
-            import psycopg
-            with psycopg.connect(self.database_url, connect_timeout=1) as conn:
+            with get_connection(self.database_url, connect_timeout=1.0) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -304,7 +332,7 @@ class Tier2CacheManager:
 
         return None
 
-    def store(
+    def _build_store_record(
         self,
         input_type: str,
         content: str,
@@ -312,15 +340,11 @@ class Tier2CacheManager:
         model_version: str = DEFAULT_MODEL_VERSION,
         prompt_version: str = DEFAULT_PROMPT_VERSION,
         policy_version: str = DEFAULT_POLICY_VERSION,
-    ) -> bool:
-        """
-        Store a successful Tier-2 analysis (including tri-state SCAM_RISK, LOW_RISK, UNKNOWN).
-        Strict Invariant: NEVER store failures, degraded fallbacks, or Tier 1 direct exits.
-        """
+    ) -> Optional[Dict[str, Any]]:
         routing_path = raw_result.get("routing_path", "")
         if routing_path not in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK"):
             logger.debug(f"Skipping cache store for non-tier2 routing path: {routing_path}")
-            return False
+            return None
 
         exact_h = compute_exact_hash(content, input_type=input_type)
         indicator_h = compute_indicator_hash(content, input_type=input_type)
@@ -348,34 +372,34 @@ class Tier2CacheManager:
             "tier2_telemetry": raw_result.get("tier2_telemetry"),
         }
 
-        # 1. Save to bounded L1 LRU memory cache
-        with self._lock:
-            self._put_memory_locked(
-                key,
-                {
-                    "input_type": input_type,
-                    "exact_hash": exact_h,
-                    "indicator_hash": indicator_h,
-                    "verdict": verdict,
-                    "risk_level": risk_level,
-                    "confidence": confidence,
-                    "routing_path": routing_path,
-                    "snapshot": snapshot,
-                    "model_version": model_version,
-                    "prompt_version": prompt_version,
-                    "policy_version": policy_version,
-                    "hit_count": 0,
-                    "created_at": now,
-                    "expires_at": expires_at,
-                },
-                now,
-            )
+        return {
+            "key": key,
+            "input_type": input_type,
+            "exact_hash": exact_h,
+            "indicator_hash": indicator_h,
+            "verdict": verdict,
+            "risk_level": risk_level,
+            "confidence": confidence,
+            "routing_path": routing_path,
+            "snapshot": snapshot,
+            "model_version": model_version,
+            "prompt_version": prompt_version,
+            "policy_version": policy_version,
+            "hit_count": 0,
+            "created_at": now,
+            "expires_at": expires_at,
+        }
 
-        # 2. Save to Postgres DB if available
+    def store_memory_record(self, record: Dict[str, Any]) -> None:
+        """Persist a prepared cache record synchronously into the bounded L1 LRU cache."""
+        with self._lock:
+            self._put_memory_locked(record["key"], dict(record), record["created_at"])
+
+    def store_postgres_record(self, record: Dict[str, Any]) -> None:
+        """Persist a prepared cache record into L2 PostgreSQL via the shared connection pool."""
         try:
-            import psycopg
             from psycopg.types.json import Json
-            with psycopg.connect(self.database_url, connect_timeout=1) as conn:
+            with get_connection(self.database_url, connect_timeout=1.0) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -395,16 +419,67 @@ class Tier2CacheManager:
                             expires_at = EXCLUDED.expires_at
                         """,
                         (
-                            input_type, exact_h, indicator_h, verdict, risk_level,
-                            confidence, routing_path, Json(snapshot), model_version,
-                            prompt_version, policy_version, now, expires_at
+                            record["input_type"], record["exact_hash"], record["indicator_hash"],
+                            record["verdict"], record["risk_level"], record["confidence"],
+                            record["routing_path"], Json(record["snapshot"]), record["model_version"],
+                            record["prompt_version"], record["policy_version"], record["created_at"],
+                            record["expires_at"],
                         ),
                     )
                     conn.commit()
-                    logger.info(f"Tier-2 Cache stored in Postgres: exact_hash={exact_h[:12]}, verdict={verdict}")
+                    logger.info(
+                        f"Tier-2 Cache stored in Postgres: exact_hash={record['exact_hash'][:12]}, verdict={record['verdict']}"
+                    )
         except Exception as exc:
             logger.warning("Tier-2 Cache Postgres store failed (retained in memory): %s", exc)
 
+    def store_memory_and_prepare_l2(
+        self,
+        input_type: str,
+        content: str,
+        raw_result: Dict[str, Any],
+        model_version: str = DEFAULT_MODEL_VERSION,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        policy_version: str = DEFAULT_POLICY_VERSION,
+    ) -> Optional[Callable[[], None]]:
+        """Write L1 RAM immediately and return a callable for background L2 Postgres persistence."""
+        record = self._build_store_record(
+            input_type=input_type,
+            content=content,
+            raw_result=raw_result,
+            model_version=model_version,
+            prompt_version=prompt_version,
+            policy_version=policy_version,
+        )
+        if record is None:
+            return None
+        self.store_memory_record(record)
+        return lambda: self.store_postgres_record(record)
+
+    def store(
+        self,
+        input_type: str,
+        content: str,
+        raw_result: Dict[str, Any],
+        model_version: str = DEFAULT_MODEL_VERSION,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        policy_version: str = DEFAULT_POLICY_VERSION,
+    ) -> bool:
+        """
+        Store a successful Tier-2 analysis (including tri-state SCAM_RISK, LOW_RISK, UNKNOWN).
+        Strict Invariant: NEVER store failures, degraded fallbacks, or Tier 1 direct exits.
+        """
+        l2_task = self.store_memory_and_prepare_l2(
+            input_type=input_type,
+            content=content,
+            raw_result=raw_result,
+            model_version=model_version,
+            prompt_version=prompt_version,
+            policy_version=policy_version,
+        )
+        if l2_task is None:
+            return False
+        l2_task()
         return True
 
     def _format_cache_hit(self, item: Dict[str, Any], lookup_latency_ms: float = 0.0) -> Dict[str, Any]:

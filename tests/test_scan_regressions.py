@@ -59,7 +59,7 @@ def test_sms_scan_routes(scan_stack, with_url, route):
     if route == "fastpath":
         router.tier1_classifier.predict.return_value.update(confidence=0.98)
     elif route in {"registry", "offline"}:
-        router.council.evaluate_sync = MagicMock(side_effect=RuntimeError("Council unavailable"))
+        router.council.evaluate_council = AsyncMock(side_effect=RuntimeError("Council unavailable"))
         if route == "offline":
             router.tier2_registry.generate_content.return_value = {"success": False, "error": "offline"}
 

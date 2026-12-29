@@ -306,16 +306,15 @@ def test_council_offline_eval_and_openrouter_payload():
     assert "https://vcb-fake.xyz" in phrases
 
     council.openrouter_api_key = "test-openrouter-key"
-    with patch("requests.post") as mock_post:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "choices": [{"message": {"content": '{"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9, "sensitive_phrases": []}'}}]
-        }
-        mock_post.return_value = mock_resp
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "choices": [{"message": {"content": '{"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9, "sensitive_phrases": []}'}}]
+    }
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
         asyncio.run(council._call_openrouter_api("gpt-6.1-sol", "msg", "sys"))
         sent_json = mock_post.call_args.kwargs["json"]
-        assert sent_json["max_tokens"] == 2048
+        assert sent_json["max_tokens"] == council.max_tokens_default
         assert sent_json["temperature"] == council.temperature_default
 
 
@@ -456,7 +455,7 @@ def test_api_scan_evidence_and_cache_roundtrip_across_verdicts(monkeypatch):
         router.tier1_classifier.predict.return_value = t1_result
         router.url_signals = MagicMock()
         router.url_signals.analyze.return_value = {"known_threat_match": False, "signals": []}
-        router._execute_tier2 = MagicMock(return_value=tier2_payload)
+        router._execute_tier2_async = AsyncMock(return_value=tier2_payload)
         return router
 
     scam_msg = "Vietcombank: Khóa tài khoản trong 24h, gửi Mã OTP ngay!"
@@ -523,7 +522,7 @@ def test_api_scan_evidence_and_cache_roundtrip_across_verdicts(monkeypatch):
     assert first_data["verdict"]["risk_level"] == "SCAM_RISK"
     assert first_data["verdict"]["evidence"] == ["Khóa tài khoản", "Mã OTP"]
     assert len(first_data["council_deliberation"]["sensitive_highlights"]) == 3
-    assert scam_router._execute_tier2.call_count == 1
+    assert scam_router._execute_tier2_async.await_count == 1
 
     second = client.post("/api/v1/scan", json={"content": scam_msg, "check_type": "SMS"})
     assert second.status_code == 200
@@ -531,7 +530,7 @@ def test_api_scan_evidence_and_cache_roundtrip_across_verdicts(monkeypatch):
     assert second_data["verdict"]["decided_by"] == "CACHE"
     assert second_data["verdict"]["evidence"] == ["Khóa tài khoản", "Mã OTP"]
     assert second_data["council_deliberation"]["sensitive_highlights"] == first_data["council_deliberation"]["sensitive_highlights"]
-    assert scam_router._execute_tier2.call_count == 1
+    assert scam_router._execute_tier2_async.await_count == 1
 
     low_msg = "Mã OTP xác thực Shopee của bạn là 123456. Không chia sẻ cho ai."
     low_router = _make_escalating_router(

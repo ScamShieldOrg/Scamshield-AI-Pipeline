@@ -259,7 +259,7 @@ def test_postgres_hit_backfills_l1_memory(monkeypatch):
     conn = MagicMock()
     conn.__enter__.return_value.cursor.return_value.__enter__.return_value = cur
     connect_mock = MagicMock(return_value=conn)
-    monkeypatch.setattr("psycopg.connect", connect_mock)
+    monkeypatch.setattr("pipeline.tier2_cache.get_connection", connect_mock)
 
     hit1 = cache.lookup("MESSAGE", content)
     assert hit1 is not None
@@ -271,6 +271,38 @@ def test_postgres_hit_backfills_l1_memory(monkeypatch):
     assert hit2 is not None
     assert hit2["hit_count"] == 5
     assert connect_mock.call_count == 1
+
+
+def test_db_pool_reuses_single_pool_per_url_and_closes_cleanly(monkeypatch):
+    from unittest.mock import MagicMock
+    from pipeline import db_pool
+
+    db_pool.close_all_pools()
+    created = []
+
+    class FakePool:
+        check_connection = staticmethod(lambda conn: None)
+
+        def __init__(self, conninfo, **kwargs):
+            self.conninfo = conninfo
+            self.kwargs = kwargs
+            self.closed = False
+            created.append(self)
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(db_pool, "ConnectionPool", FakePool)
+    p1 = db_pool.get_pool("postgresql://u:p@localhost:5432/db1")
+    p2 = db_pool.get_pool("postgresql://u:p@localhost:5432/db1")
+    assert p1 is p2
+    assert len(created) == 1
+    assert p1.kwargs["min_size"] == 0
+    assert p1.kwargs["max_size"] >= 2
+
+    db_pool.close_all_pools()
+    assert p1.closed is True
+    assert db_pool._POOLS == {}
 
 
 def test_router_skips_cache_on_tier1_fastpath_and_caches_tier2_with_dynamic_versions():
@@ -332,3 +364,74 @@ def test_router_skips_cache_on_tier1_fastpath_and_caches_tier2_with_dynamic_vers
     assert store_kwargs["prompt_version"] == COUNCIL_PROMPT_VERSION
     assert "tau=0.90" in store_kwargs["policy_version"]
     cache.release_inflight.assert_called_once_with("k1")
+
+
+def test_async_single_flight_and_background_l2_store(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from fastapi import BackgroundTasks
+    from pipeline.two_tier_router import TwoTierRouter
+
+    cache = Tier2CacheManager()
+    l2_writes = []
+    monkeypatch.setattr(cache, "store_postgres_record", lambda rec: l2_writes.append(rec))
+    # Prevent real Postgres lookup on cold miss
+    monkeypatch.setattr(cache, "lookup", lambda *args, **kwargs: cache.lookup_memory(*args, **kwargs))
+
+    router = TwoTierRouter.__new__(TwoTierRouter)
+    router.tau = 0.90
+    router.use_council = True
+    router.cache_manager = cache
+    router.rag_retriever = None
+    router.council = MagicMock(
+        council_version="ForensicCouncil-v2.0",
+        consensus_rules={"scam_risk_threshold": 0.60, "low_risk_threshold": 0.40},
+    )
+    router.tier1_classifier = MagicMock()
+    router.tier1_classifier.predict.return_value = {
+        "label": "REVIEW", "class_id": 0, "confidence": 0.55,
+        "calibrated_scam_prob": 0.45, "latency_ms": 4.0, "matched_cues": [],
+    }
+    router.url_signals = MagicMock()
+    router.url_signals.analyze.return_value = {"known_threat_match": False, "signals": []}
+
+    async def slow_tier2(**kwargs):
+        await asyncio.sleep(0.08)
+        return {
+            "message": kwargs["message"],
+            "final_label": "SCAM-RISK",
+            "final_confidence": 0.91,
+            "is_scam": True,
+            "is_unknown": False,
+            "scam_type": "Phishing",
+            "risk_level": "HIGH",
+            "explanation": "Lừa đảo chiếm đoạt tài khoản.",
+            "routing_path": "TIER_2_FORENSIC_COUNCIL",
+            "model_name": "ForensicCouncil-v2.0",
+            "escalated": True,
+            "tier1_telemetry": kwargs["tier1_summary"],
+            "tier2_telemetry": {"status": "EXECUTED"},
+        }
+
+    router._execute_tier2_async = AsyncMock(side_effect=slow_tier2)
+    bg1 = BackgroundTasks()
+    bg2 = BackgroundTasks()
+    msg = "Canh bao tai khoan cua ban bi khoa, truy cap https://vcb-check.xyz"
+
+    async def run_concurrent():
+        return await asyncio.gather(
+            router.classify_async(msg, scan_id="SC-1", background_tasks=bg1),
+            router.classify_async(msg, scan_id="SC-2", background_tasks=bg2),
+        )
+
+    res1, res2 = asyncio.run(run_concurrent())
+    assert router._execute_tier2_async.await_count == 1
+    assert {res1["routing_path"], res2["routing_path"]} == {"TIER_2_FORENSIC_COUNCIL", "CACHE_HIT_TIER_2"}
+    # L1 RAM was populated synchronously, while L2 Postgres write is deferred to BackgroundTasks
+    assert len(cache._memory_cache) == 1
+    assert len(l2_writes) == 0
+    assert len(bg1.tasks) + len(bg2.tasks) == 1
+
+    asyncio.run(bg1())
+    asyncio.run(bg2())
+    assert len(l2_writes) == 1

@@ -9,6 +9,8 @@ Provides decoupled RESTful AI inference endpoints for:
 ==============================================================================
 """
 
+import asyncio
+import inspect
 import os
 import sys
 import time
@@ -20,7 +22,7 @@ import re
 from datetime import datetime, timezone
 from typing import Dict, Any, List
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
@@ -37,6 +39,7 @@ from pipeline.two_tier_router import TwoTierRouter
 from pipeline.deterministic_features import extract_deterministic_features
 from pipeline.verdict_contract import normalize_verdict
 from pipeline.tier2_cache import Tier2CacheManager
+from pipeline.db_pool import close_all_pools
 from api.visobert_app import router as visobert_router
 from pipeline.persistence import check_database, ensure_core_schema, save_scan
 from pipeline.rag import BgeM3Embedder, RagRetriever, RemoteBgeM3Embedder, apply_rag_migration
@@ -213,6 +216,18 @@ def startup_event():
         logger.error(f"Failed to initialize TwoTierRouter: {e}", exc_info=True)
 
 
+@app.on_event("shutdown")
+async def shutdown_event():
+    global router_instance
+    if router_instance is not None:
+        council = getattr(router_instance, "council", None)
+        if council is not None and hasattr(council, "stop_background_probe"):
+            council.stop_background_probe()
+        if inspect.iscoroutinefunction(getattr(router_instance, "aclose", None)):
+            await router_instance.aclose()
+    close_all_pools()
+
+
 @app.get("/health", response_model=HealthResponse)
 def health_check():
     """Health check endpoint for Docker container & Kubernetes readiness probe."""
@@ -328,14 +343,14 @@ def _build_recommendations(content_or_is_scam=None, is_scam=False, risk_level="L
 
 @app.post("/api/v1/scan", response_model=StandardScanResponse,
           responses={500: {"model": StandardScanResponse, "description": "Model inference failed"}})
-def scan_message(req: ScanRequest):
+async def scan_message(req: ScanRequest, background_tasks: BackgroundTasks):
     """
     Main Scan Endpoint conforming to ScamShield Contract (docs/04_API_CONTRACTS_AND_SCHEMAS.md).
     SMS uses ViSoBERT plus URL signals; standalone URL uses URL signals only.
     """
     global router_instance
     if not router_instance:
-        startup_event()
+        await asyncio.to_thread(startup_event)
     if not router_instance:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -346,13 +361,22 @@ def scan_message(req: ScanRequest):
     scan_id = f"SC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
     try:
-        raw_res = router_instance.classify(
-            content_to_scan,
-            force_tier2=req.force_tier2,
-            check_type=req.check_type,
-            use_cache=True,
-            scan_id=scan_id,
-        )
+        if inspect.iscoroutinefunction(getattr(router_instance, "classify_async", None)):
+            raw_res = await router_instance.classify_async(
+                content_to_scan,
+                force_tier2=req.force_tier2,
+                check_type=req.check_type,
+                use_cache=True,
+                scan_id=scan_id,
+                background_tasks=background_tasks,
+            )
+        else:
+            raw_res = await asyncio.to_thread(
+                router_instance.classify,
+                content_to_scan,
+                force_tier2=req.force_tier2,
+                check_type=req.check_type,
+            )
     except Exception as e:
         logger.error(f"Inference error during scan: {e}", exc_info=True)
         return JSONResponse(
@@ -528,7 +552,8 @@ def scan_message(req: ScanRequest):
 
     try:
         verdict_str = risk_level
-        save_scan(
+        await asyncio.to_thread(
+            save_scan,
             content=req.content,
             input_type=req.check_type,
             core_check_id=req.core_check_id,
@@ -553,15 +578,22 @@ def scan_message(req: ScanRequest):
 
 
 @app.post("/api/v1/scan/raw")
-def scan_message_raw(req: ScanRequest):
+async def scan_message_raw(req: ScanRequest):
     """Debug endpoint returning exact internal router output dictionary."""
     if not router_instance:
         raise HTTPException(status_code=503, detail="AI Engine not initialized")
-    return router_instance.classify(
+    if inspect.iscoroutinefunction(getattr(router_instance, "classify_async", None)):
+        return await router_instance.classify_async(
+            req.content,
+            force_tier2=req.force_tier2,
+            check_type=req.check_type,
+            use_cache=False,
+        )
+    return await asyncio.to_thread(
+        router_instance.classify,
         req.content,
         force_tier2=req.force_tier2,
         check_type=req.check_type,
-        use_cache=False,
     )
 
 

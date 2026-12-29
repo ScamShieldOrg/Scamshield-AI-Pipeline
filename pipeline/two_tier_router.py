@@ -12,6 +12,7 @@ Description:
 ==============================================================================
 """
 
+import asyncio
 import time
 import json
 import logging
@@ -224,6 +225,20 @@ class TwoTierRouter:
     def tier2_registry(self, value: Optional[ModelRegistry]) -> None:
         self._tier2_registry = value
 
+    async def aclose(self) -> None:
+        """Close async resources owned by the router (e.g., ForensicCouncil HTTP client)."""
+        if self.council is not None:
+            await self.council.aclose()
+
+    @staticmethod
+    def _is_cacheable_tier2_result(result: Dict[str, Any]) -> bool:
+        is_degraded = bool((result.get("tier2_telemetry") or {}).get("degraded_fallback"))
+        return (
+            result.get("routing_path") in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK")
+            and result.get("final_label") != "UNKNOWN"
+            and not is_degraded
+        )
+
     def _cache_versions(self) -> tuple[str, str, str]:
         if self.use_council and self.council is not None:
             raw_ver = getattr(self.council, "council_version", None)
@@ -242,28 +257,14 @@ class TwoTierRouter:
             f"tau={self.tau:.2f}",
         )
 
-    def classify(
+    def _run_tier1_stage(
         self,
         message: str,
-        force_tier2: bool = False,
-        check_type: str = "SMS",
-        *,
-        use_cache: bool = True,
-        scan_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """
-        Process and classify an incoming message through the 2-Tier Architecture.
-
-        Args:
-            message: Vietnamese SMS text or a standalone HTTP(S) URL.
-            force_tier2: Force escalation to Tier 2 regardless of Tier 1 confidence.
-            check_type: Exactly SMS or URL. Core handles phone and bank-account checks.
-
-        Returns:
-            dict containing final classification, detailed Tier 1 & Tier 2 telemetry,
-            routing rationale, latency, and cost breakdown.
-        """
-        start_overall = time.perf_counter()
+        start_overall: float,
+        force_tier2: bool,
+        check_type: str,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Run URL reputation and Tier-1 local ViSoBERT; returns (early_exit_result, escalation_ctx)."""
         if check_type not in {"SMS", "URL"}:
             raise ValueError("check_type must be SMS or URL")
 
@@ -277,7 +278,7 @@ class TwoTierRouter:
                 f"URL khớp danh sách mối đe dọa đã biết của {', '.join(matched_sources)}."
                 if matched else "Chưa có đủ bằng chứng để kết luận URL an toàn hay nguy hiểm."
             )
-            return {
+            return ({
                 "message": message,
                 "final_label": "SCAM-RISK" if matched else "UNKNOWN",
                 "final_confidence": 1.0 if matched else 0.0,
@@ -297,15 +298,12 @@ class TwoTierRouter:
                 "total_latency_ms": round((time.perf_counter() - start_overall) * 1000, 2),
                 "total_cost_usd": 0.0,
                 "escalated": False,
-            }
+            }, None)
 
         url_evidence = [self.url_signals.analyze(url) for url in extract_urls(message)]
         url_threat_match = any(item["known_threat_match"] for item in url_evidence)
         tier2_url_evidence = council_evidence(url_evidence)
 
-        # -------------------------------------------------------------
-        # Step 1: Execute Tier 1 Local Fast-Path (PhoBERT CPU)
-        # -------------------------------------------------------------
         t1_result = self.tier1_classifier.predict(message)
         t1_confidence = t1_result["confidence"]
         t1_is_sure = (t1_confidence >= self.tau)
@@ -328,9 +326,6 @@ class TwoTierRouter:
             ),
         }
 
-        # -------------------------------------------------------------
-        # Case A: Fast-Path Direct Exit (Tier 1 is Confident >= tau)
-        # -------------------------------------------------------------
         url_conflict = url_threat_match and t1_result["label"] == "HAM"
         guardrail_reason = (
             should_escalate_tier1_guardrail(message, url_threat_match=url_threat_match)
@@ -344,7 +339,7 @@ class TwoTierRouter:
                 f"Phản hồi trực tiếp tại thiết bị, KHÔNG cần gọi Cloud LLM (Tiết kiệm 100% chi phí và tối ưu độ trễ)."
             )
             standardized_t1_label = "SCAM-RISK" if t1_result["label"] in ["SCAM", "SCAM-RISK"] else "LOW-RISK"
-            return {
+            return ({
                 "message": message,
                 "final_label": standardized_t1_label,
                 "final_confidence": t1_confidence,
@@ -379,15 +374,33 @@ class TwoTierRouter:
                 "total_latency_ms": round(total_elapsed_ms, 2),
                 "total_cost_usd": 0.0,
                 "escalated": False,
-            }
+            }, None)
 
-        # -------------------------------------------------------------
-        # Case B: Escalate to Tier 2 (Cache -> Single-Flight -> Cloud)
-        # Reason: Ambiguous case (Confidence < tau) or forced audit
-        # -------------------------------------------------------------
         fallback_trigger = ("FORCED_AUDIT" if force_tier2 else "URL_THREAT_CONFLICT" if url_conflict
                             else guardrail_reason if guardrail_reason
                             else f"LOW_CONFIDENCE ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%)")
+        return (None, {
+            "tier1_summary": tier1_summary,
+            "t1_confidence": t1_confidence,
+            "url_conflict": url_conflict,
+            "tier2_url_evidence": tier2_url_evidence,
+            "fallback_trigger": fallback_trigger,
+        })
+
+    def classify(
+        self,
+        message: str,
+        force_tier2: bool = False,
+        check_type: str = "SMS",
+        *,
+        use_cache: bool = True,
+        scan_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronous 2-Tier classification entry point (CLI, scripts, sync tests)."""
+        start_overall = time.perf_counter()
+        early_result, ctx = self._run_tier1_stage(message, start_overall, force_tier2, check_type)
+        if early_result is not None or ctx is None:
+            return early_result  # type: ignore[return-value]
 
         cache_input_type = "MESSAGE"
         model_ver, prompt_ver, policy_ver = self._cache_versions()
@@ -434,7 +447,6 @@ class TwoTierRouter:
                 if cached_hit is not None:
                     return cached_hit
             else:
-                # Close the sub-millisecond in-process race window via L1 memory only (0 DB calls).
                 memory_hit = self.cache_manager.lookup_memory(
                     input_type=cache_input_type,
                     content=message,
@@ -450,19 +462,9 @@ class TwoTierRouter:
             result = self._execute_tier2(
                 message=message,
                 start_overall=start_overall,
-                tier1_summary=tier1_summary,
-                t1_confidence=t1_confidence,
-                url_conflict=url_conflict,
-                tier2_url_evidence=tier2_url_evidence,
-                fallback_trigger=fallback_trigger,
+                **ctx,
             )
-            is_degraded = bool((result.get("tier2_telemetry") or {}).get("degraded_fallback"))
-            if (
-                cache_enabled
-                and result.get("routing_path") in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK")
-                and result.get("final_label") != "UNKNOWN"
-                and not is_degraded
-            ):
+            if cache_enabled and self._is_cacheable_tier2_result(result):
                 try:
                     payload_to_store = {**result, "scan_id": scan_id} if scan_id else result
                     self.cache_manager.store(
@@ -480,6 +482,211 @@ class TwoTierRouter:
             if is_leader and inflight_key is not None and self.cache_manager is not None:
                 self.cache_manager.release_inflight(inflight_key)
 
+    async def classify_async(
+        self,
+        message: str,
+        force_tier2: bool = False,
+        check_type: str = "SMS",
+        *,
+        use_cache: bool = True,
+        scan_id: Optional[str] = None,
+        background_tasks: Any = None,
+    ) -> Dict[str, Any]:
+        """Async 2-Tier classification entry point for FastAPI/Uvicorn (no per-request asyncio.run)."""
+        start_overall = time.perf_counter()
+        early_result, ctx = await asyncio.to_thread(
+            self._run_tier1_stage, message, start_overall, force_tier2, check_type,
+        )
+        if early_result is not None or ctx is None:
+            return early_result  # type: ignore[return-value]
+
+        cache_input_type = "MESSAGE"
+        model_ver, prompt_ver, policy_ver = self._cache_versions()
+        cache_enabled = self.cache_manager is not None and use_cache
+        inflight_token = None
+        is_leader = False
+
+        if cache_enabled and not force_tier2:
+            cached_hit = self.cache_manager.lookup_memory(
+                input_type=cache_input_type,
+                content=message,
+                model_version=model_ver,
+                prompt_version=prompt_ver,
+                policy_version=policy_ver,
+            )
+            if cached_hit is None:
+                try:
+                    cached_hit = await asyncio.to_thread(
+                        self.cache_manager.lookup,
+                        cache_input_type,
+                        message,
+                        model_ver,
+                        prompt_ver,
+                        policy_ver,
+                    )
+                except Exception as e:
+                    logger.warning(f"Tier-2 cache lookup failed: {e}")
+                    cached_hit = None
+            if cached_hit is not None:
+                return cached_hit
+
+            inflight_token, is_leader, inflight_event = self.cache_manager.acquire_inflight_async(
+                input_type=cache_input_type,
+                content=message,
+                model_version=model_ver,
+                prompt_version=prompt_ver,
+                policy_version=policy_ver,
+            )
+            if not is_leader:
+                logger.info("Tier-2 Single-Flight (async): awaiting in-flight analysis...")
+                try:
+                    await asyncio.wait_for(inflight_event.wait(), timeout=45.0)
+                except asyncio.TimeoutError:
+                    logger.warning("Tier-2 Single-Flight (async): wait timed out after 45s")
+                cached_hit = self.cache_manager.lookup_memory(
+                    input_type=cache_input_type,
+                    content=message,
+                    model_version=model_ver,
+                    prompt_version=prompt_ver,
+                    policy_version=policy_ver,
+                )
+                if cached_hit is None:
+                    try:
+                        cached_hit = await asyncio.to_thread(
+                            self.cache_manager.lookup,
+                            cache_input_type,
+                            message,
+                            model_ver,
+                            prompt_ver,
+                            policy_ver,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Cache lookup after async single-flight wait failed: {e}")
+                if cached_hit is not None:
+                    return cached_hit
+            else:
+                memory_hit = self.cache_manager.lookup_memory(
+                    input_type=cache_input_type,
+                    content=message,
+                    model_version=model_ver,
+                    prompt_version=prompt_ver,
+                    policy_version=policy_ver,
+                )
+                if memory_hit is not None:
+                    self.cache_manager.release_inflight_async(inflight_token)
+                    return memory_hit
+
+        try:
+            result = await self._execute_tier2_async(
+                message=message,
+                start_overall=start_overall,
+                **ctx,
+            )
+            if cache_enabled and self._is_cacheable_tier2_result(result):
+                try:
+                    payload_to_store = {**result, "scan_id": scan_id} if scan_id else result
+                    l2_task = self.cache_manager.store_memory_and_prepare_l2(
+                        input_type=cache_input_type,
+                        content=message,
+                        raw_result=payload_to_store,
+                        model_version=model_ver,
+                        prompt_version=prompt_ver,
+                        policy_version=policy_ver,
+                    )
+                    if l2_task is not None:
+                        if background_tasks is not None:
+                            background_tasks.add_task(l2_task)
+                        else:
+                            await asyncio.to_thread(l2_task)
+                except Exception as e:
+                    logger.warning(f"Failed to store Tier-2 analysis in cache: {e}")
+            return result
+        finally:
+            if is_leader and inflight_token is not None and self.cache_manager is not None:
+                self.cache_manager.release_inflight_async(inflight_token)
+
+    def _prepare_tier2_context(self, message: str):
+        tier2_input = normalize_tier2_input(message)
+        rag_chunks = []
+        rag_meta = {"status": "UNAVAILABLE", "embedding_model": MODEL_NAME,
+                    "embedding_version": MODEL_REVISION, "sources": [], "cited_chunk_ids": []}
+        if self.rag_retriever is not None:
+            rag_chunks, rag_meta = self.rag_retriever.retrieve(tier2_input.message)
+            rag_meta = {**rag_meta, "cited_chunk_ids": []}
+        rag_prompt = format_rag_evidence(rag_chunks)
+        return tier2_input, rag_chunks, rag_meta, rag_prompt
+
+    def _format_council_result(
+        self,
+        *,
+        message: str,
+        start_overall: float,
+        tier1_summary: Dict[str, Any],
+        t1_confidence: float,
+        fallback_trigger: str,
+        rag_chunks: List[Dict[str, Any]],
+        rag_meta: Dict[str, Any],
+        rag_prompt: str,
+        council_res: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        routing_reason = (
+            f"Tầng 1 phân vân ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%), rơi vào vùng rủi ro bỏ sót lừa đảo (FNR). "
+            f"Kích hoạt Tầng 2 (Consolidated 3-Agent Forensic Council) với cơ chế Early-Exit và phản biện chống Alarm Fatigue."
+        )
+        cited_ids = filter_cited_chunk_ids(council_res.get("cited_chunk_ids"), rag_prompt)
+        c_label, c_risk, c_explanation, grounding_status = _enforce_rag_grounding(
+            rag_chunks=rag_chunks,
+            rag_prompt=rag_prompt,
+            cited_chunk_ids=cited_ids,
+            final_label=council_res["final_label"],
+            risk_level=council_res["risk_level"],
+            explanation=council_res["unified_rationale"],
+            specialist_votes=council_res.get("specialist_votes"),
+        )
+        model_name = f"ForensicCouncil-v1.1 ({'EarlyExit' if council_res['early_exit_triggered'] else 'FullPanel'})"
+        rag_meta["retrieved_chunk_ids"] = [c["chunk_id"] for c in rag_chunks if "chunk_id" in c]
+        rag_meta["cited_chunk_ids"] = cited_ids
+        rag_meta["grounding_status"] = grounding_status
+        rag_meta["prompt_version"] = COUNCIL_PROMPT_VERSION
+        rag_meta["model_version"] = model_name
+        council_deliberation = _resolve_council_deliberation(message, council_res, c_label)
+        total_elapsed_ms = (time.perf_counter() - start_overall) * 1000
+        return {
+            "message": message,
+            "final_label": c_label,
+            "final_confidence": council_res["consensus_scam_prob"],
+            "is_scam": (c_label == "SCAM-RISK"),
+            "is_unknown": (c_label == "UNKNOWN"),
+            "scam_type": council_res.get("scam_type") or ("Dấu hiệu rủi ro lừa đảo (Hội đồng Forensic)" if c_label == "SCAM-RISK" else "Nội dung an toàn (Hội đồng Forensic)"),
+            "risk_level": c_risk,
+            "explanation": c_explanation,
+            "routing_path": "TIER_2_FORENSIC_COUNCIL",
+            "routing_reason": routing_reason,
+            "tier_used": "Tier 2 (AI Forensic Council)",
+            "model_name": model_name,
+            "tier1_telemetry": tier1_summary,
+            "tier2_telemetry": {
+                "status": "EXECUTED",
+                "architecture": "3-Agent Multi-LLM Heterogeneous Council",
+                "consensus_score": council_res["consensus_scam_prob"],
+                "early_exit": council_res["early_exit_triggered"],
+                "defender_intervened": council_res["defender_intervened"],
+                "degraded_fallback": council_res.get("degraded_fallback", False),
+                "grounding_status": grounding_status,
+                "prompt_version": COUNCIL_PROMPT_VERSION,
+                "model_version": model_name,
+                "latency_ms": council_res["total_latency_ms"],
+                "cost_usd": council_res["estimated_council_cost_usd"],
+                "fallback_trigger": fallback_trigger,
+                "specialist_votes": council_res["specialist_votes"],
+                "rag": rag_meta,
+            },
+            "council_deliberation": council_deliberation,
+            "total_latency_ms": round(total_elapsed_ms, 2),
+            "total_cost_usd": council_res["estimated_council_cost_usd"],
+            "escalated": True,
+        }
+
     def _execute_tier2(
         self,
         *,
@@ -491,22 +698,9 @@ class TwoTierRouter:
         tier2_url_evidence: List[Dict[str, Any]],
         fallback_trigger: str,
     ) -> Dict[str, Any]:
-        # Prepare one request-local context shared by retrieval and both cloud paths.
-        tier2_input = normalize_tier2_input(message)
-        rag_chunks = []
-        rag_meta = {"status": "UNAVAILABLE", "embedding_model": MODEL_NAME,
-                    "embedding_version": MODEL_REVISION, "sources": [], "cited_chunk_ids": []}
-        if self.rag_retriever is not None:
-            rag_chunks, rag_meta = self.rag_retriever.retrieve(tier2_input.message)
-            rag_meta = {**rag_meta, "cited_chunk_ids": []}
-        rag_prompt = format_rag_evidence(rag_chunks)
+        tier2_input, rag_chunks, rag_meta, rag_prompt = self._prepare_tier2_context(message)
 
-        # Check if Forensic Council is enabled
         if self.use_council and self.council:
-            routing_reason = (
-                f"Tầng 1 phân vân ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%), rơi vào vùng rủi ro bỏ sót lừa đảo (FNR). "
-                f"Kích hoạt Tầng 2 (Consolidated 3-Agent Forensic Council) với cơ chế Early-Exit và phản biện chống Alarm Fatigue."
-            )
             logger.info(f"Escalating message to Tier 2 Forensic Council. Reason: {fallback_trigger}")
             try:
                 council_res = self.council.evaluate_sync(
@@ -515,61 +709,102 @@ class TwoTierRouter:
                     url_evidence=tier2_url_evidence,
                     rag_evidence=rag_prompt,
                 )
-                cited_ids = filter_cited_chunk_ids(council_res.get("cited_chunk_ids"), rag_prompt)
-                c_label, c_risk, c_explanation, grounding_status = _enforce_rag_grounding(
+                return self._format_council_result(
+                    message=message,
+                    start_overall=start_overall,
+                    tier1_summary=tier1_summary,
+                    t1_confidence=t1_confidence,
+                    fallback_trigger=fallback_trigger,
                     rag_chunks=rag_chunks,
+                    rag_meta=rag_meta,
                     rag_prompt=rag_prompt,
-                    cited_chunk_ids=cited_ids,
-                    final_label=council_res["final_label"],
-                    risk_level=council_res["risk_level"],
-                    explanation=council_res["unified_rationale"],
-                    specialist_votes=council_res.get("specialist_votes"),
+                    council_res=council_res,
                 )
-                model_name = f"ForensicCouncil-v1.1 ({'EarlyExit' if council_res['early_exit_triggered'] else 'FullPanel'})"
-                rag_meta["retrieved_chunk_ids"] = [c["chunk_id"] for c in rag_chunks if "chunk_id" in c]
-                rag_meta["cited_chunk_ids"] = cited_ids
-                rag_meta["grounding_status"] = grounding_status
-                rag_meta["prompt_version"] = COUNCIL_PROMPT_VERSION
-                rag_meta["model_version"] = model_name
-                council_deliberation = _resolve_council_deliberation(message, council_res, c_label)
-                total_elapsed_ms = (time.perf_counter() - start_overall) * 1000
-                return {
-                    "message": message,
-                    "final_label": c_label,
-                    "final_confidence": council_res["consensus_scam_prob"],
-                    "is_scam": (c_label == "SCAM-RISK"),
-                    "is_unknown": (c_label == "UNKNOWN"),
-                    "scam_type": council_res.get("scam_type") or ("Dấu hiệu rủi ro lừa đảo (Hội đồng Forensic)" if c_label == "SCAM-RISK" else "Nội dung an toàn (Hội đồng Forensic)"),
-                    "risk_level": c_risk,
-                    "explanation": c_explanation,
-                    "routing_path": "TIER_2_FORENSIC_COUNCIL",
-                    "routing_reason": routing_reason,
-                    "tier_used": "Tier 2 (AI Forensic Council)",
-                    "model_name": model_name,
-                    "tier1_telemetry": tier1_summary,
-                    "tier2_telemetry": {
-                        "status": "EXECUTED",
-                        "architecture": "3-Agent Multi-LLM Heterogeneous Council",
-                        "consensus_score": council_res["consensus_scam_prob"],
-                        "early_exit": council_res["early_exit_triggered"],
-                        "defender_intervened": council_res["defender_intervened"],
-                        "degraded_fallback": council_res.get("degraded_fallback", False),
-                        "grounding_status": grounding_status,
-                        "prompt_version": COUNCIL_PROMPT_VERSION,
-                        "model_version": model_name,
-                        "latency_ms": council_res["total_latency_ms"],
-                        "cost_usd": council_res["estimated_council_cost_usd"],
-                        "fallback_trigger": fallback_trigger,
-                        "specialist_votes": council_res["specialist_votes"],
-                        "rag": rag_meta,
-                    },
-                    "council_deliberation": council_deliberation,
-                    "total_latency_ms": round(total_elapsed_ms, 2),
-                    "total_cost_usd": council_res["estimated_council_cost_usd"],
-                    "escalated": True,
-                }
             except Exception as e:
                 logger.error(f"Forensic Council execution failed: {e}. Falling back to single LLM registry.")
+
+        return self._execute_registry_fallback(
+            message=message,
+            start_overall=start_overall,
+            tier1_summary=tier1_summary,
+            t1_confidence=t1_confidence,
+            url_conflict=url_conflict,
+            tier2_url_evidence=tier2_url_evidence,
+            fallback_trigger=fallback_trigger,
+            tier2_input=tier2_input,
+            rag_chunks=rag_chunks,
+            rag_meta=rag_meta,
+            rag_prompt=rag_prompt,
+        )
+
+    async def _execute_tier2_async(
+        self,
+        *,
+        message: str,
+        start_overall: float,
+        tier1_summary: Dict[str, Any],
+        t1_confidence: float,
+        url_conflict: bool,
+        tier2_url_evidence: List[Dict[str, Any]],
+        fallback_trigger: str,
+    ) -> Dict[str, Any]:
+        tier2_input, rag_chunks, rag_meta, rag_prompt = await asyncio.to_thread(
+            self._prepare_tier2_context, message,
+        )
+
+        if self.use_council and self.council:
+            logger.info(f"Escalating message to Tier 2 Forensic Council (async). Reason: {fallback_trigger}")
+            try:
+                council_res = await self.council.evaluate_council(
+                    tier2_input.message,
+                    sanitize_pii=False,
+                    url_evidence=tier2_url_evidence,
+                    rag_evidence=rag_prompt,
+                )
+                return self._format_council_result(
+                    message=message,
+                    start_overall=start_overall,
+                    tier1_summary=tier1_summary,
+                    t1_confidence=t1_confidence,
+                    fallback_trigger=fallback_trigger,
+                    rag_chunks=rag_chunks,
+                    rag_meta=rag_meta,
+                    rag_prompt=rag_prompt,
+                    council_res=council_res,
+                )
+            except Exception as e:
+                logger.error(f"Forensic Council async execution failed: {e}. Falling back to single LLM registry.")
+
+        return await asyncio.to_thread(
+            self._execute_registry_fallback,
+            message=message,
+            start_overall=start_overall,
+            tier1_summary=tier1_summary,
+            t1_confidence=t1_confidence,
+            url_conflict=url_conflict,
+            tier2_url_evidence=tier2_url_evidence,
+            fallback_trigger=fallback_trigger,
+            tier2_input=tier2_input,
+            rag_chunks=rag_chunks,
+            rag_meta=rag_meta,
+            rag_prompt=rag_prompt,
+        )
+
+    def _execute_registry_fallback(
+        self,
+        *,
+        message: str,
+        start_overall: float,
+        tier1_summary: Dict[str, Any],
+        t1_confidence: float,
+        url_conflict: bool,
+        tier2_url_evidence: List[Dict[str, Any]],
+        fallback_trigger: str,
+        tier2_input: Any,
+        rag_chunks: List[Dict[str, Any]],
+        rag_meta: Dict[str, Any],
+        rag_prompt: str,
+    ) -> Dict[str, Any]:
 
         routing_reason = (
             f"Tầng 1 phân vân ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%), rơi vào vùng rủi ro bỏ sót lừa đảo (FNR). "
