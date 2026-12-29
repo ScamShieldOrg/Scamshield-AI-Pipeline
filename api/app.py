@@ -132,6 +132,62 @@ app.add_middleware(
 router_instance: TwoTierRouter = None
 cache_manager = Tier2CacheManager()
 _phishtank_bootstrap_started = False
+_rag_init_lock = threading.Lock()
+
+
+def _sanitize_error_detail(exc: Exception, max_len: int = 200) -> str:
+    """Return concise error type + message without leaking credentials in URLs."""
+    raw = re.sub(r"://[^/@\s]+@", "://***@", str(exc) or "")
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if not raw:
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {raw[:max_len]}"
+
+
+def _ensure_rag_components():
+    """Initialize (or retry initializing) RAG embedder, retriever, and ingestor lazily."""
+    with _rag_init_lock:
+        if not hasattr(app.state, "rag_embedder"):
+            app.state.rag_embedder = None
+        if not hasattr(app.state, "rag_ingestor"):
+            app.state.rag_ingestor = None
+        if not hasattr(app.state, "rag_init_error"):
+            app.state.rag_init_error = None
+
+        if os.getenv("RAG_ENABLED", "true").lower() != "true":
+            app.state.rag_init_error = "RAG is disabled (RAG_ENABLED=false)"
+            return None, None
+
+        if app.state.rag_ingestor is not None and app.state.rag_embedder is not None:
+            return RagRetriever(app.state.rag_embedder), app.state.rag_ingestor
+
+        try:
+            try:
+                ensure_core_schema()
+            except Exception as core_err:
+                logger.debug("Core schema pre-check during RAG init: %s", type(core_err).__name__)
+            apply_rag_migration()
+            if app.state.rag_embedder is None:
+                remote_embedder_url = os.getenv("RAG_EMBEDDER_URL", "").strip()
+                if remote_embedder_url:
+                    app.state.rag_embedder = RemoteBgeM3Embedder(
+                        endpoint_url=remote_embedder_url,
+                        token=os.getenv("RAG_EMBEDDER_TOKEN", ""),
+                    )
+                    logger.info("RAG configured with RemoteBgeM3Embedder: %s", remote_embedder_url)
+                else:
+                    app.state.rag_embedder = BgeM3Embedder()
+            rag_retriever = RagRetriever(app.state.rag_embedder)
+            if app.state.rag_ingestor is None:
+                app.state.rag_ingestor = RagIngestor(app.state.rag_embedder)
+                app.state.rag_ingestor.start_daily_refresh()
+            app.state.rag_init_error = None
+            logger.info("RAG embedder initialized once; ingestion and inference share the instance.")
+            return rag_retriever, app.state.rag_ingestor
+        except Exception as rag_error:
+            app.state.rag_init_error = _sanitize_error_detail(rag_error)
+            logger.warning("RAG unavailable during init: %s", app.state.rag_init_error, exc_info=True)
+            return None, None
 
 
 def _download_missing_phishtank_feed():
@@ -157,31 +213,7 @@ def startup_event():
             logger.info("Core PostgreSQL schema verified/initialized.")
         except Exception as db_init_error:
             logger.warning("Core PostgreSQL schema init skipped: %s", type(db_init_error).__name__)
-        rag_retriever = None
-        if not hasattr(app.state, "rag_embedder"):
-            app.state.rag_embedder = None
-        if not hasattr(app.state, "rag_ingestor"):
-            app.state.rag_ingestor = None
-        if os.getenv("RAG_ENABLED", "true").lower() == "true":
-            try:
-                apply_rag_migration()
-                if app.state.rag_embedder is None:
-                    remote_embedder_url = os.getenv("RAG_EMBEDDER_URL", "").strip()
-                    if remote_embedder_url:
-                        app.state.rag_embedder = RemoteBgeM3Embedder(
-                            endpoint_url=remote_embedder_url,
-                            token=os.getenv("RAG_EMBEDDER_TOKEN", ""),
-                        )
-                        logger.info("RAG configured with RemoteBgeM3Embedder: %s", remote_embedder_url)
-                    else:
-                        app.state.rag_embedder = BgeM3Embedder()
-                rag_retriever = RagRetriever(app.state.rag_embedder)
-                if app.state.rag_ingestor is None:
-                    app.state.rag_ingestor = RagIngestor(app.state.rag_embedder)
-                    app.state.rag_ingestor.start_daily_refresh()
-                logger.info("RAG embedder initialized once; ingestion and inference share the instance.")
-            except Exception as rag_error:
-                logger.warning("RAG unavailable at startup: %s", type(rag_error).__name__)
+        rag_retriever, _ = _ensure_rag_components()
         router_instance = TwoTierRouter(
             confidence_threshold=float(os.getenv("TIER1_CONFIDENCE_THRESHOLD", "0.90")),
             api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
@@ -630,7 +662,10 @@ def refresh_rag_sources():
     """Trigger an on-demand RAG ingestion refresh (e.g. after starting a remote embedder)."""
     ingestor = getattr(app.state, "rag_ingestor", None)
     if ingestor is None:
-        raise HTTPException(status_code=503, detail="RAG ingestor is not enabled or unavailable")
+        _, ingestor = _ensure_rag_components()
+    if ingestor is None:
+        init_error = getattr(app.state, "rag_init_error", None) or "RAG ingestor is not enabled or unavailable"
+        raise HTTPException(status_code=503, detail=f"RAG ingestor is unavailable: {init_error}")
     counts = ingestor.refresh()
     return {"status": "ok", "counts": counts}
 
@@ -638,14 +673,15 @@ def refresh_rag_sources():
 @app.post("/api/v1/rag/ingest", response_model=RagIngestResponse)
 def ingest_community_rag_document(req: RagIngestRequest):
     """Ingest a PII-masked community scam scenario from Core into pgvector (rag_documents + rag_chunks)."""
-    if not getattr(app.state, "rag_ingestor", None):
-        startup_event()
-
     ingestor = getattr(app.state, "rag_ingestor", None)
     if ingestor is None:
+        _, ingestor = _ensure_rag_components()
+
+    if ingestor is None:
+        init_error = getattr(app.state, "rag_init_error", None) or "check RAG_ENABLED and pgvector database"
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="RAG ingestor is unavailable (check RAG_ENABLED and pgvector database)",
+            detail=f"RAG ingestor is unavailable ({init_error})",
         )
 
     title = f"[{req.category_code or 'COMMUNITY'}] {req.source} ({req.indicator_type or 'SIGNAL'})"
@@ -656,14 +692,16 @@ def ingest_community_rag_document(req: RagIngestRequest):
             title=title[:500],
             text=req.masked_text,
             source_type="COMMUNITY_SIGNAL",
+            source_name=req.source,
             source_url=req.source_url,
+            category_code=req.category_code,
             case_label=case_label,
         )
     except Exception as exc:
         logger.error("RAG ingest failed for %s: %s", req.document_id, exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to index document into pgvector: {type(exc).__name__}",
+            detail=f"Failed to index document into pgvector: {_sanitize_error_detail(exc)}",
         ) from exc
 
     return RagIngestResponse(
