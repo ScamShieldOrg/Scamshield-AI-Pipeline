@@ -17,34 +17,36 @@ logger = logging.getLogger("ScamShield.DBPool")
 DEFAULT_DATABASE_URL = "postgresql://scamshield:scamshield@localhost:5432/scamshield_ai"
 
 _POOLS_LOCK = threading.Lock()
-_POOLS: Dict[str, ConnectionPool] = {}
+_POOLS: Dict[tuple[int, str], ConnectionPool] = {}
 
 
 def resolve_database_url(database_url: Optional[str] = None) -> str:
     return database_url or os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
 
 
-def get_pool(database_url: Optional[str] = None, *, connect_timeout: float = 5.0) -> ConnectionPool:
-    """Return a shared, lazily opened ConnectionPool keyed by database_url."""
+def get_pool(database_url: Optional[str] = None) -> ConnectionPool:
+    """Return a shared, lazily opened ConnectionPool keyed by (pid, database_url)."""
     url = resolve_database_url(database_url)
+    pool_key = (os.getpid(), url)
     with _POOLS_LOCK:
-        pool = _POOLS.get(url)
+        pool = _POOLS.get(pool_key)
         if pool is not None and not pool.closed:
             return pool
         max_size = max(2, int(os.getenv("DB_POOL_MAX_SIZE", "10")))
+        pool_connect_timeout = max(2, int(os.getenv("DB_POOL_CONNECT_TIMEOUT", "5")))
         pool = ConnectionPool(
             conninfo=url,
             min_size=0,
             max_size=max_size,
-            timeout=max(1.0, float(connect_timeout)),
+            timeout=float(pool_connect_timeout),
             max_idle=300.0,
             max_lifetime=1800.0,
             num_workers=2,
             check=ConnectionPool.check_connection,
-            kwargs={"connect_timeout": max(1, int(connect_timeout))},
+            kwargs={"connect_timeout": pool_connect_timeout},
             open=True,
         )
-        _POOLS[url] = pool
+        _POOLS[pool_key] = pool
         return pool
 
 
@@ -54,8 +56,8 @@ def get_connection(
     *,
     connect_timeout: float = 5.0,
 ) -> Iterator[psycopg.Connection]:
-    """Borrow a pooled PostgreSQL connection and return it cleanly on exit."""
-    pool = get_pool(database_url, connect_timeout=connect_timeout)
+    """Borrow a pooled PostgreSQL connection with a per-call checkout timeout."""
+    pool = get_pool(database_url)
     with pool.connection(timeout=max(0.5, float(connect_timeout))) as conn:
         yield conn
 

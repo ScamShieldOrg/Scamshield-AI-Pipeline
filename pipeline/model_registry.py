@@ -201,9 +201,8 @@ class ModelRegistry:
         try:
             resp = requests.get(
                 endpoint,
-                params={"key": self.api_key},
                 timeout=timeout,
-                headers={"Accept": "application/json"}
+                headers={"Accept": "application/json", "x-goog-api-key": self.api_key},
             )
 
             if resp.status_code != 200:
@@ -408,10 +407,9 @@ class ModelRegistry:
         try:
             resp = requests.post(
                 endpoint,
-                params={"key": self.api_key},
                 json=payload,
                 timeout=15,
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             )
             elapsed_ms = (time.perf_counter() - start_time) * 1000
 

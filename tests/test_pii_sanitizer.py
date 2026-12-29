@@ -35,6 +35,16 @@ class TestMessagePIISanitizer(unittest.TestCase):
         self.assertNotIn("001202009876", clean)
         self.assertIn("[CITIZEN_ID_REDACTED]", clean)
 
+    def test_sanitize_cmnd_9_digits_accented_and_unaccented(self):
+        for msg in (
+            "Vui long gui so chung minh nhan dan 123456789 de xac nhan.",
+            "Cung cấp số chứng minh nhân dân: 123456789 ngay trong 24h.",
+        ):
+            clean, manifest = self.sanitizer.sanitize(msg)
+            self.assertNotIn("123456789", clean)
+            self.assertIn("[CITIZEN_ID_REDACTED]", clean)
+            self.assertEqual(manifest["cccd"], ["123456789"])
+
     def test_sanitize_balance(self):
         msg = "Bien dong so du: -500,000 VND. So du con lai: 15,200,000 VND."
         clean, manifest = self.sanitizer.sanitize(msg)

@@ -29,7 +29,7 @@ class MessagePIISanitizer:
 
     # 1. Citizen Identity: 12-digit CCCD or 9-digit CMND preceded by context keywords
     CCCD_PATTERN = re.compile(
-        r"(?i)\b(?:cccd|cmnd|cmt|căn\s*cước|can\s*cuoc|chứng\s*minh(?:\s*thư)?|chung\s*minh(?:\s*thu)?|định\s*danh|dinh\s*danh)\s*[:#\-]?\s*(\d{9}|\d{12})\b"
+        r"(?i)\b(?:cccd|cmnd|cmt|căn\s*cước|can\s*cuoc|chứng\s*minh(?:\s*(?:thư|nhân\s*dân))?|chung\s*minh(?:\s*(?:thu|nhan\s*dan))?|định\s*danh|dinh\s*danh)\s*[:#\-]?\s*(\d{9}|\d{12})\b"
     )
 
     # Standalone 12-digit numeric sequences starting with 0 likely to be CCCD
