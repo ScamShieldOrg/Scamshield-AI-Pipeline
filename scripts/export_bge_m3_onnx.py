@@ -41,10 +41,7 @@ def export_bge_m3_int8(output_dir: Path, *, max_length: int = 512) -> Path:
     # Export FP32 (>2 GB with external tensor files) into a temporary directory so no stale FP32 shards remain.
     with tempfile.TemporaryDirectory(prefix="bge_m3_fp32_") as tmp_dir:
         fp32_path = Path(tmp_dir) / "bge_m3_fp32.onnx"
-        torch.onnx.export(
-            wrapper,
-            (sample["input_ids"], sample["attention_mask"]),
-            str(fp32_path),
+        export_kwargs = dict(
             input_names=["input_ids", "attention_mask"],
             output_names=["last_hidden_state"],
             dynamic_axes={
@@ -54,6 +51,21 @@ def export_bge_m3_int8(output_dir: Path, *, max_length: int = 512) -> Path:
             },
             opset_version=17,
         )
+        try:
+            torch.onnx.export(
+                wrapper,
+                (sample["input_ids"], sample["attention_mask"]),
+                str(fp32_path),
+                dynamo=False,
+                **export_kwargs,
+            )
+        except TypeError:
+            torch.onnx.export(
+                wrapper,
+                (sample["input_ids"], sample["attention_mask"]),
+                str(fp32_path),
+                **export_kwargs,
+            )
         quantize_dynamic(
             model_input=str(fp32_path),
             model_output=str(int8_path),

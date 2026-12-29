@@ -27,6 +27,7 @@ services:
       - "8000:8000"
     volumes:
       - ./data:/app/data
+      - ./models:/app/models:ro
       - bge-m3-model-cache:/app/model-cache
     env_file:
       - path: .env
