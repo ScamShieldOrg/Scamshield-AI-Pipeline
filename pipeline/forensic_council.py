@@ -1170,7 +1170,7 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         else:
             unified_rationale = (
                 f"**Kết luận Đánh Giá Đa Chiều Từ AI:** {conclusion_map.get(final_label, final_label)}.\n"
-                f"Tỷ lệ đồng thuận điều chỉnh: {weighted_scam_prob*100:.1f}%. ({voting_desc}).\n"
+                f"Điểm rủi ro tổng hợp: {weighted_scam_prob*100:.1f}/100. ({voting_desc}).\n"
                 + "\n".join(analyses)
             )
 

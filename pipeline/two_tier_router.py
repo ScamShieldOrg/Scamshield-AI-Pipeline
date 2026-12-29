@@ -33,7 +33,7 @@ from .deterministic_features import (
     should_escalate_tier1_ham_url_guardrail,
 )
 from .rag import RagRetriever, normalize_tier2_input, format_rag_evidence, MODEL_NAME, MODEL_REVISION
-from .tier2_cache import Tier2CacheManager
+from .tier2_cache import DEFAULT_POLICY_VERSION, Tier2CacheManager
 from .prompt_logging import log_tier2_prompt
 
 logger = logging.getLogger("ScamShield.TwoTierRouter")
@@ -168,12 +168,12 @@ class TwoTierRouter:
             return (
                 model_ver,
                 COUNCIL_PROMPT_VERSION,
-                f"tau={self.tau:.2f};scam={scam_thresh};low={low_thresh}",
+                f"tau={self.tau:.2f};scam={scam_thresh};low={low_thresh};policy={DEFAULT_POLICY_VERSION}",
             )
         return (
             "SingleCloudLLM",
             SYSTEM_PROMPT_TIER_2_VERSION,
-            f"tau={self.tau:.2f}",
+            f"tau={self.tau:.2f};policy={DEFAULT_POLICY_VERSION}",
         )
 
     def _run_tier1_stage(
@@ -285,6 +285,7 @@ class TwoTierRouter:
                 "message": message,
                 "final_label": standardized_t1_label,
                 "final_confidence": t1_confidence,
+                "scam_probability": round(t1_scam_prob, 4),
                 "is_scam": (standardized_t1_label == "SCAM-RISK"),
                 "is_unknown": False,
                 "scam_type": (
@@ -657,10 +658,18 @@ class TwoTierRouter:
         rag_meta["model_version"] = model_name
         council_deliberation = _resolve_council_deliberation(message, council_res, c_label)
         total_elapsed_ms = (time.perf_counter() - start_overall) * 1000
+        council_scam_prob = max(0.0, min(1.0, float(council_res["consensus_scam_prob"])))
+        if c_label == "SCAM-RISK":
+            council_confidence = round(council_scam_prob, 4)
+        elif c_label == "LOW-RISK":
+            council_confidence = round(1.0 - council_scam_prob, 4)
+        else:
+            council_confidence = round(max(council_scam_prob, 1.0 - council_scam_prob), 4)
         return {
             "message": message,
             "final_label": c_label,
-            "final_confidence": council_res["consensus_scam_prob"],
+            "final_confidence": council_confidence,
+            "scam_probability": round(council_scam_prob, 4),
             "is_scam": (c_label == "SCAM-RISK"),
             "is_unknown": (c_label == "UNKNOWN"),
             "scam_type": council_res.get("scam_type") or ("Dấu hiệu rủi ro lừa đảo (Hội đồng Forensic)" if c_label == "SCAM-RISK" else "Nội dung an toàn (Hội đồng Forensic)"),
@@ -883,10 +892,15 @@ class TwoTierRouter:
                 # Estimated cost for Lite model (~$0.075 / 1M input tokens, ~$0.30 / 1M output tokens -> ~$0.00005 per request)
                 estimated_cost = 0.00005
 
+                cloud_conf = max(0.0, min(1.0, final_conf))
+                cloud_scam_prob = (
+                    cloud_conf if is_scam else (1.0 - cloud_conf if final_label == "LOW-RISK" else 0.5)
+                )
                 return {
                     "message": message,
                     "final_label": final_label,
-                    "final_confidence": round(final_conf, 4),
+                    "final_confidence": round(cloud_conf, 4),
+                    "scam_probability": round(cloud_scam_prob, 4),
                     "is_scam": is_scam,
                     "is_unknown": final_label == "UNKNOWN",
                     "scam_type": scam_type,

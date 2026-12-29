@@ -426,7 +426,7 @@ async def scan_message(req: ScanRequest, background_tasks: BackgroundTasks):
         )
 
     is_scam = raw_res.get("is_scam", False)
-    confidence = float(raw_res.get("final_confidence", 0.0))
+    confidence = max(0.0, min(1.0, float(raw_res.get("final_confidence", 0.0))))
     tier_executed = 2 if raw_res.get("escalated", False) else 1
     final_label = raw_res.get("final_label", "")
     risk_level = normalize_verdict(final_label)
@@ -434,8 +434,17 @@ async def scan_message(req: ScanRequest, background_tasks: BackgroundTasks):
     routing_path = raw_res.get("routing_path", "")
     model_score = round(confidence * 100.0, 1)
 
+    raw_scam_prob = raw_res.get("scam_probability")
+    if raw_scam_prob is None:
+        t2_tel_for_prob = raw_res.get("tier2_telemetry") or {}
+        if isinstance(t2_tel_for_prob, dict) and t2_tel_for_prob.get("consensus_score") is not None:
+            raw_scam_prob = t2_tel_for_prob.get("consensus_score")
+
     if risk_level == "UNKNOWN":
         risk_score = None
+    elif raw_scam_prob is not None:
+        clamped_scam_prob = max(0.0, min(1.0, float(raw_scam_prob)))
+        risk_score = round(clamped_scam_prob * 100.0, 1)
     elif is_scam:
         # GĐ1: Bỏ hoàn toàn nâng điểm giả 88.5; giữ nguyên điểm thật của mô hình
         risk_score = model_score
