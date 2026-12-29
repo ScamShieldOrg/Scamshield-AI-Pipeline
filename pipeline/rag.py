@@ -15,8 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import psycopg
-
+from .db_pool import get_connection
 from .pii_sanitizer import sanitize_pii
 
 LOG = logging.getLogger(__name__)
@@ -29,9 +28,8 @@ CALIBRATION_PATH = ROOT / "config" / "rag_threshold.json"
 
 def apply_rag_migration(database_url: str | None = None) -> None:
     """Upgrade existing database volumes before RAG retrieval or ingestion."""
-    url = database_url or os.getenv("DATABASE_URL", "postgresql://scamshield:scamshield@localhost:5432/scamshield_ai")
     sql = (ROOT / "db" / "migrations" / "002_rag.sql").read_text(encoding="utf-8")
-    with psycopg.connect(url, connect_timeout=5) as conn:
+    with get_connection(database_url, connect_timeout=5.0) as conn:
         conn.execute(sql)
 
 
@@ -215,7 +213,7 @@ class RagRetriever:
             meta["threshold"] = threshold
             vector = self.embedder.encode([normalized_message])[0]
             literal = "[" + ",".join(str(float(value)) for value in vector) + "]"
-            with psycopg.connect(self.database_url, connect_timeout=2) as conn:
+            with get_connection(self.database_url, connect_timeout=2.0) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """SELECT c.id, d.title, d.source_url, c.chunk_text,

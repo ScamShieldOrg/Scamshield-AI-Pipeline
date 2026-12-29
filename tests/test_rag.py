@@ -49,7 +49,7 @@ def test_retrieval_discards_weak_top_five(monkeypatch, tmp_path):
                                  (8, "Nguồn B", "https://example.org/b", "Tin thật", 0.42, "hash-b")]
     conn = MagicMock()
     conn.__enter__.return_value.cursor.return_value.__enter__.return_value = cur
-    monkeypatch.setattr("pipeline.rag.psycopg.connect", lambda *args, **kwargs: conn)
+    monkeypatch.setattr("pipeline.rag.get_connection", lambda *args, **kwargs: conn)
     embedder = FakeEmbedder()
     chunks, meta = RagRetriever(embedder, threshold_path=calibration).retrieve("Tin nhắn đã che PII")
     assert chunks == []
@@ -121,7 +121,7 @@ def test_retrieval_uses_only_thresholded_unique_chunks(monkeypatch, tmp_path):
                                  (9, "Nguồn C", "https://example.org/c", "Yếu", 0.7, "other")]
     conn = MagicMock()
     conn.__enter__.return_value.cursor.return_value.__enter__.return_value = cur
-    monkeypatch.setattr("pipeline.rag.psycopg.connect", lambda *args, **kwargs: conn)
+    monkeypatch.setattr("pipeline.rag.get_connection", lambda *args, **kwargs: conn)
     chunks, meta = RagRetriever(FakeEmbedder(), threshold_path=calibration).retrieve("tin nhắn")
     assert [chunk["chunk_id"] for chunk in chunks] == [7]
     assert meta["status"] == "USED"
