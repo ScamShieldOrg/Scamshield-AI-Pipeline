@@ -457,8 +457,8 @@ def test_onnx_embedder_cls_pooling_and_l2_normalization(monkeypatch, tmp_path):
         "input_ids": np.ones((1, 4), dtype=np.int64),
         "attention_mask": np.ones((1, 4), dtype=np.int64),
     })
-    monkeypatch.setitem(__import__("sys").modules, "onnxruntime", fake_ort)
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda *args, **kwargs: fake_tok)
+    monkeypatch.setitem(__import__("sys").modules, "onnxruntime", fake_ort)
 
     embedder = OnnxBgeM3Embedder(tmp_path)
     vecs = embedder.encode(["Tin nhắn kiểm thử ONNX"])
@@ -638,3 +638,73 @@ def test_rag_refresh_endpoint_requires_auth_and_triggers_ingestor(monkeypatch):
     assert auth.status_code == 200
     assert auth.json() == {"status": "ok", "counts": {"ingested": 4, "failed": 0}}
     assert ingestor.refresh.call_count == 1
+
+
+def test_rag_ingest_endpoint_recovers_lazily_when_router_already_started(monkeypatch):
+    from fastapi.testclient import TestClient
+    import api.app as api_module
+
+    # Simulate startup where router_instance initialized, but RAG failed transiently so rag_ingestor stayed None.
+    monkeypatch.setattr(api_module, "router_instance", object())
+    monkeypatch.setattr(api_module.app.state, "rag_embedder", None, raising=False)
+    monkeypatch.setattr(api_module.app.state, "rag_ingestor", None, raising=False)
+    monkeypatch.setattr(api_module.app.state, "rag_init_error", "Transient DB error", raising=False)
+    monkeypatch.setenv("RAG_ENABLED", "true")
+    monkeypatch.setenv("RAG_EMBEDDER_URL", "https://demo.ngrok-free.app/embed")
+    monkeypatch.setattr(api_module, "ensure_core_schema", lambda: True)
+    monkeypatch.setattr(api_module, "apply_rag_migration", lambda: None)
+
+    ingestor = MagicMock()
+    monkeypatch.setattr(api_module, "RagIngestor", MagicMock(return_value=ingestor))
+
+    client = TestClient(api_module.app)
+    payload = {
+        "document_id": "community-signal-42",
+        "source": "tinnhiemmang",
+        "source_url": "https://tinnhiemmang.vn/website-lua-dao",
+        "category_code": "GIA_DANH_NGAN_HANG",
+        "indicator_type": "URL",
+        "risk_score": 85,
+        "masked_text": "Kịch bản giả mạo ngân hàng yêu cầu nhập OTP tại trang web lạ.",
+    }
+
+    unauth = client.post("/api/v1/rag/ingest", json=payload)
+    assert unauth.status_code == 401
+
+    resp = client.post(
+        "/api/v1/rag/ingest",
+        json=payload,
+        headers={"Authorization": "Bearer test-service-token"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "success"
+    assert body["data"]["document_id"] == "community-signal-42"
+    ingestor._ingest_document.assert_called_once()
+    call_kwargs = ingestor._ingest_document.call_args.kwargs
+    assert call_kwargs["source_name"] == "tinnhiemmang"
+    assert call_kwargs["category_code"] == "GIA_DANH_NGAN_HANG"
+    assert call_kwargs["case_label"] == "SCAM"
+
+
+def test_rag_ingest_endpoint_surfaces_init_reason_when_rag_disabled(monkeypatch):
+    from fastapi.testclient import TestClient
+    import api.app as api_module
+
+    monkeypatch.setattr(api_module, "router_instance", object())
+    monkeypatch.setattr(api_module.app.state, "rag_embedder", None, raising=False)
+    monkeypatch.setattr(api_module.app.state, "rag_ingestor", None, raising=False)
+    monkeypatch.setenv("RAG_ENABLED", "false")
+
+    client = TestClient(api_module.app)
+    resp = client.post(
+        "/api/v1/rag/ingest",
+        json={
+            "document_id": "community-signal-99",
+            "source": "chongluadao",
+            "masked_text": "Cảnh báo lừa đảo mạo danh cơ quan chức năng.",
+        },
+        headers={"Authorization": "Bearer test-service-token"},
+    )
+    assert resp.status_code == 503
+    assert "RAG_ENABLED=false" in resp.json()["detail"]
