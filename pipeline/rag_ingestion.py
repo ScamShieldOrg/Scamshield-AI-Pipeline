@@ -91,7 +91,10 @@ class RagIngestor:
                         cur.execute("UPDATE rag_documents SET expires_at = %s, updated_at = %s WHERE document_key = %s",
                                     (_now() + timedelta(days=7), _now(), document_key))
                     return
-        vectors = self.embedder.encode(chunks)
+        try:
+            vectors = self.embedder.encode(chunks, priority="ingestion")
+        except TypeError:
+            vectors = self.embedder.encode(chunks)
         now = _now()
         with get_connection(self.database_url, connect_timeout=5.0) as conn:
             with conn.cursor() as cur:

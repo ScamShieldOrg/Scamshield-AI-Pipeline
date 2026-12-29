@@ -343,13 +343,14 @@ def save_scan(
                 inference_id = cursor.fetchone()[0]
                 rag = tier2.get("rag") or {}
                 if rag.get("status") == "USED":
+                    retrieval_method = str(rag.get("retrieval_method") or "BGE_M3_DENSE_COSINE")[:30]
                     for rank, source in enumerate(rag.get("sources", []), start=1):
                         cursor.execute(
                             """INSERT INTO inference_retrieved_chunks
                                (inference_id, chunk_id, retrieval_rank, similarity_score,
                                 retrieval_method, used_in_prompt, retrieved_at)
-                               VALUES (%s,%s,%s,%s,'BGE_M3_DENSE_COSINE',true,%s)""",
-                            (inference_id, source["chunk_id"], rank, source["similarity"], now),
+                               VALUES (%s,%s,%s,%s,%s,true,%s)""",
+                            (inference_id, source["chunk_id"], rank, source["similarity"], retrieval_method, now),
                         )
 
 

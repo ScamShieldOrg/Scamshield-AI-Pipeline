@@ -42,7 +42,7 @@ from pipeline.tier2_cache import Tier2CacheManager
 from pipeline.db_pool import close_all_pools
 from api.visobert_app import router as visobert_router
 from pipeline.persistence import check_database, ensure_core_schema, save_scan
-from pipeline.rag import BgeM3Embedder, RagRetriever, RemoteBgeM3Embedder, apply_rag_migration
+from pipeline.rag import BgeM3Embedder, OnnxBgeM3Embedder, RagRetriever, RemoteBgeM3Embedder, apply_rag_migration
 from pipeline.rag_ingestion import RagIngestor
 from scripts.update_phishtank import feed_path, main as download_phishtank_feed
 from api.schemas import (
@@ -170,12 +170,18 @@ def startup_event():
                 apply_rag_migration()
                 if app.state.rag_embedder is None:
                     remote_embedder_url = os.getenv("RAG_EMBEDDER_URL", "").strip()
+                    onnx_embedder_dir = os.getenv("RAG_ONNX_MODEL_DIR", "").strip()
                     if remote_embedder_url:
                         app.state.rag_embedder = RemoteBgeM3Embedder(
                             endpoint_url=remote_embedder_url,
                             token=os.getenv("RAG_EMBEDDER_TOKEN", ""),
+                            timeout=float(os.getenv("RAG_EMBEDDER_TIMEOUT_SECONDS", "3.0")),
+                            ingestion_timeout=float(os.getenv("RAG_INGEST_EMBEDDER_TIMEOUT_SECONDS", "20.0")),
                         )
                         logger.info("RAG configured with RemoteBgeM3Embedder: %s", remote_embedder_url)
+                    elif onnx_embedder_dir:
+                        app.state.rag_embedder = OnnxBgeM3Embedder(onnx_embedder_dir)
+                        logger.info("RAG configured with OnnxBgeM3Embedder: %s", onnx_embedder_dir)
                     else:
                         app.state.rag_embedder = BgeM3Embedder()
                 rag_retriever = RagRetriever(app.state.rag_embedder)
@@ -225,6 +231,9 @@ async def shutdown_event():
             council.stop_background_probe()
         if inspect.iscoroutinefunction(getattr(router_instance, "aclose", None)):
             await router_instance.aclose()
+    embedder = getattr(app.state, "rag_embedder", None)
+    if embedder is not None and hasattr(embedder, "close"):
+        embedder.close()
     close_all_pools()
 
 
