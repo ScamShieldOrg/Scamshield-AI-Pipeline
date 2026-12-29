@@ -388,9 +388,12 @@ def test_hybrid_retrieval_boosts_borderline_dense_and_falls_back_without_pg_trgm
     assert meta["similarity_kind"] == "hybrid_cosine_trgm_not_scam_probability"
     assert chunks[0]["similarity"] == 0.82
     executed_sql = cur.execute.call_args.args[0]
+    executed_params = cur.execute.call_args.args[1]
     assert "WITH dense_top AS" in executed_sql
     assert "lexical_top AS" in executed_sql
     assert "<%%" in executed_sql
+    assert "ORDER BY word_similarity(%s, c.chunk_text) DESC, c.id" in executed_sql
+    assert len(executed_params) == 11
 
     # Fallback when pg_trgm extension is missing
     class UndefinedFunction(Exception):

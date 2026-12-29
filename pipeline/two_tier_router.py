@@ -611,7 +611,9 @@ class TwoTierRouter:
             specialist_votes=council_res.get("specialist_votes"),
             strong_non_rag_consensus=strong_consensus,
         )
-        model_name = f"ForensicCouncil-v1.1 ({'EarlyExit' if council_res['early_exit_triggered'] else 'FullPanel'})"
+        raw_council_ver = getattr(self.council, "council_version", None)
+        council_ver = raw_council_ver if isinstance(raw_council_ver, str) and raw_council_ver else "ForensicCouncil-v2.0"
+        model_name = f"{council_ver} ({'EarlyExit' if council_res['early_exit_triggered'] else 'FullPanel'})"
         rag_meta["retrieved_chunk_ids"] = [c["chunk_id"] for c in rag_chunks if "chunk_id" in c]
         rag_meta["cited_chunk_ids"] = cited_ids
         rag_meta["grounding_status"] = grounding_status

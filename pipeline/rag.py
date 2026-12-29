@@ -334,6 +334,7 @@ lexical_top AS (
       AND vector_dims(c.embedding) = 1024
       AND c.embedding_model = %s AND c.embedding_version = %s
       AND %s <%% c.chunk_text
+    ORDER BY word_similarity(%s, c.chunk_text) DESC, c.id
     LIMIT 20
 ),
 candidates AS (
@@ -404,7 +405,7 @@ class RagRetriever:
                                 _HYBRID_RETRIEVE_SQL,
                                 (
                                     literal, model, version, literal,
-                                    literal, model, version, lexical_query,
+                                    literal, model, version, lexical_query, lexical_query,
                                     lexical_query, lexical_query,
                                 ),
                             )
