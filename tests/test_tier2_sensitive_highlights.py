@@ -291,10 +291,10 @@ def test_council_compute_consensus_exposes_highlights_across_verdicts():
     assert consensus["sensitive_highlights"][0]["severity"] == "info"
 
 
-def test_council_offline_eval_and_vibi_max_tokens():
+def test_council_offline_eval_and_openrouter_payload():
     council = ForensicCouncil()
-    for attr in ("openrouter_api_key", "gemini_api_key", "openai_api_key", "anthropic_api_key", "groq_api_key"):
-        setattr(council, attr, "")
+    council.openrouter_api_key = ""
+    council.gemini_api_key = ""
 
     benign_res = council.evaluate_sync("Alo 1 2 3 4")
     assert benign_res["council_deliberation"]["sensitive_highlights"] == []
@@ -305,7 +305,7 @@ def test_council_offline_eval_and_vibi_max_tokens():
     assert "Khóa tài khoản" in phrases
     assert "https://vcb-fake.xyz" in phrases
 
-    council.openai_api_key = "test-vibi-key"
+    council.openrouter_api_key = "test-openrouter-key"
     with patch("requests.post") as mock_post:
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -313,8 +313,10 @@ def test_council_offline_eval_and_vibi_max_tokens():
             "choices": [{"message": {"content": '{"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9, "sensitive_phrases": []}'}}]
         }
         mock_post.return_value = mock_resp
-        asyncio.run(council._call_vibi_api("gpt-6.1-sol", "msg", "sys"))
-        assert mock_post.call_args.kwargs["json"]["max_tokens"] == 1024
+        asyncio.run(council._call_openrouter_api("gpt-6.1-sol", "msg", "sys"))
+        sent_json = mock_post.call_args.kwargs["json"]
+        assert sent_json["max_tokens"] == 2048
+        assert sent_json["temperature"] == council.temperature_default
 
 
 def test_router_recalibrates_highlights_on_rag_downgrade_and_preserves_raw_url_casing():
@@ -443,53 +445,76 @@ def test_router_single_llm_fallback_exposes_highlights_without_specialist_keys()
 def test_api_scan_evidence_and_cache_roundtrip_across_verdicts(monkeypatch):
     client = TestClient(api.app, headers={"Authorization": "Bearer test-service-token"})
 
+    def _make_escalating_router(t1_result, tier2_payload):
+        router = TwoTierRouter.__new__(TwoTierRouter)
+        router.tau = 0.90
+        router.use_council = True
+        router.cache_manager = api.cache_manager
+        router.rag_retriever = None
+        router.council = MagicMock(council_version="ForensicCouncil-v2.0", consensus_rules={"scam_risk_threshold": 0.60, "low_risk_threshold": 0.40})
+        router.tier1_classifier = MagicMock()
+        router.tier1_classifier.predict.return_value = t1_result
+        router.url_signals = MagicMock()
+        router.url_signals.analyze.return_value = {"known_threat_match": False, "signals": []}
+        router._execute_tier2 = MagicMock(return_value=tier2_payload)
+        return router
+
     scam_msg = "Vietcombank: Khóa tài khoản trong 24h, gửi Mã OTP ngay!"
-    scam_router = MagicMock()
-    scam_router.classify.return_value = {
-        "message": scam_msg,
-        "final_label": "SCAM-RISK",
-        "final_confidence": 0.93,
-        "is_scam": True,
-        "is_unknown": False,
-        "scam_type": "Mạo danh ngân hàng",
-        "risk_level": "HIGH",
-        "explanation": "Phát hiện dấu hiệu mạo danh ngân hàng đòi OTP.",
-        "routing_path": "TIER_2_FORENSIC_COUNCIL",
-        "routing_reason": "Escalated",
-        "model_name": "ForensicCouncil-v1.1 (FullPanel)",
-        "escalated": True,
-        "total_latency_ms": 120.0,
-        "total_cost_usd": 0.0003,
-        "tier1_telemetry": {"label": "SCAM", "confidence": 0.65, "matched_cues": ["Khóa tài khoản"]},
-        "tier2_telemetry": {"status": "EXECUTED", "specialist_votes": {}},
-        "council_deliberation": {
-            "final_synthesis": "SCAM-RISK",
-            "consensus_ratio": "3/3",
-            "sensitive_highlights": [
-                {
-                    "phrase": "khóa tài khoản",
-                    "category": "urgency",
-                    "severity": "warning",
-                    "reason": "Đe dọa khóa tài khoản.",
-                    "source_role": "ROLE_PSYCHO_TEENCODE",
-                },
-                {
-                    "phrase": "Mã OTP",
-                    "category": "credential",
-                    "severity": "danger",
-                    "reason": "Yêu cầu mã OTP.",
-                    "source_role": "ROLE_CYBER_BANK",
-                },
-                {
-                    "phrase": "không tồn tại trong tin nhắn",
-                    "category": "manipulation",
-                    "severity": "warning",
-                    "reason": "Should be filtered",
-                    "source_role": "ROLE_DEFENDER",
-                },
-            ],
+    scam_router = _make_escalating_router(
+        {
+            "label": "SCAM",
+            "class_id": 1,
+            "confidence": 0.65,
+            "calibrated_scam_prob": 0.65,
+            "latency_ms": 5.0,
+            "matched_cues": ["Khóa tài khoản"],
         },
-    }
+        {
+            "message": scam_msg,
+            "final_label": "SCAM-RISK",
+            "final_confidence": 0.93,
+            "is_scam": True,
+            "is_unknown": False,
+            "scam_type": "Mạo danh ngân hàng",
+            "risk_level": "HIGH",
+            "explanation": "Phát hiện dấu hiệu mạo danh ngân hàng đòi OTP.",
+            "routing_path": "TIER_2_FORENSIC_COUNCIL",
+            "routing_reason": "Escalated",
+            "model_name": "ForensicCouncil-v1.1 (FullPanel)",
+            "escalated": True,
+            "total_latency_ms": 120.0,
+            "total_cost_usd": 0.0003,
+            "tier1_telemetry": {"label": "SCAM", "confidence": 0.65, "matched_cues": ["Khóa tài khoản"]},
+            "tier2_telemetry": {"status": "EXECUTED", "specialist_votes": {}},
+            "council_deliberation": {
+                "final_synthesis": "SCAM-RISK",
+                "consensus_ratio": "3/3",
+                "sensitive_highlights": [
+                    {
+                        "phrase": "khóa tài khoản",
+                        "category": "urgency",
+                        "severity": "warning",
+                        "reason": "Đe dọa khóa tài khoản.",
+                        "source_role": "ROLE_PSYCHO_TEENCODE",
+                    },
+                    {
+                        "phrase": "Mã OTP",
+                        "category": "credential",
+                        "severity": "danger",
+                        "reason": "Yêu cầu mã OTP.",
+                        "source_role": "ROLE_CYBER_BANK",
+                    },
+                    {
+                        "phrase": "không tồn tại trong tin nhắn",
+                        "category": "manipulation",
+                        "severity": "warning",
+                        "reason": "Should be filtered",
+                        "source_role": "ROLE_DEFENDER",
+                    },
+                ],
+            },
+        },
+    )
     monkeypatch.setattr(api, "router_instance", scam_router)
 
     first = client.post("/api/v1/scan", json={"content": scam_msg, "check_type": "SMS"})
@@ -498,7 +523,7 @@ def test_api_scan_evidence_and_cache_roundtrip_across_verdicts(monkeypatch):
     assert first_data["verdict"]["risk_level"] == "SCAM_RISK"
     assert first_data["verdict"]["evidence"] == ["Khóa tài khoản", "Mã OTP"]
     assert len(first_data["council_deliberation"]["sensitive_highlights"]) == 3
-    assert scam_router.classify.call_count == 1
+    assert scam_router._execute_tier2.call_count == 1
 
     second = client.post("/api/v1/scan", json={"content": scam_msg, "check_type": "SMS"})
     assert second.status_code == 200
@@ -506,40 +531,49 @@ def test_api_scan_evidence_and_cache_roundtrip_across_verdicts(monkeypatch):
     assert second_data["verdict"]["decided_by"] == "CACHE"
     assert second_data["verdict"]["evidence"] == ["Khóa tài khoản", "Mã OTP"]
     assert second_data["council_deliberation"]["sensitive_highlights"] == first_data["council_deliberation"]["sensitive_highlights"]
-    assert scam_router.classify.call_count == 1
+    assert scam_router._execute_tier2.call_count == 1
 
     low_msg = "Mã OTP xác thực Shopee của bạn là 123456. Không chia sẻ cho ai."
-    low_router = MagicMock()
-    low_router.classify.return_value = {
-        "message": low_msg,
-        "final_label": "LOW-RISK",
-        "final_confidence": 0.95,
-        "is_scam": False,
-        "is_unknown": False,
-        "scam_type": "Thông báo dịch vụ",
-        "risk_level": "LOW",
-        "explanation": "OTP chuẩn.",
-        "routing_path": "TIER_2_FORENSIC_COUNCIL",
-        "model_name": "ForensicCouncil-v1.1 (FullPanel)",
-        "escalated": True,
-        "total_latency_ms": 80.0,
-        "total_cost_usd": 0.0002,
-        "tier1_telemetry": {"label": "HAM", "confidence": 0.60, "matched_cues": []},
-        "tier2_telemetry": {"status": "EXECUTED", "specialist_votes": {}},
-        "council_deliberation": {
-            "final_synthesis": "LOW-RISK",
-            "consensus_ratio": "0/3",
-            "sensitive_highlights": [
-                {
-                    "phrase": "Mã OTP",
-                    "category": "credential",
-                    "severity": "info",
-                    "reason": "Không chia sẻ OTP cho ai.",
-                    "source_role": "ROLE_DEFENDER",
-                }
-            ],
+    low_router = _make_escalating_router(
+        {
+            "label": "HAM",
+            "class_id": 0,
+            "confidence": 0.60,
+            "calibrated_scam_prob": 0.40,
+            "latency_ms": 5.0,
+            "matched_cues": [],
         },
-    }
+        {
+            "message": low_msg,
+            "final_label": "LOW-RISK",
+            "final_confidence": 0.95,
+            "is_scam": False,
+            "is_unknown": False,
+            "scam_type": "Thông báo dịch vụ",
+            "risk_level": "LOW",
+            "explanation": "OTP chuẩn.",
+            "routing_path": "TIER_2_FORENSIC_COUNCIL",
+            "model_name": "ForensicCouncil-v1.1 (FullPanel)",
+            "escalated": True,
+            "total_latency_ms": 80.0,
+            "total_cost_usd": 0.0002,
+            "tier1_telemetry": {"label": "HAM", "confidence": 0.60, "matched_cues": []},
+            "tier2_telemetry": {"status": "EXECUTED", "specialist_votes": {}},
+            "council_deliberation": {
+                "final_synthesis": "LOW-RISK",
+                "consensus_ratio": "0/3",
+                "sensitive_highlights": [
+                    {
+                        "phrase": "Mã OTP",
+                        "category": "credential",
+                        "severity": "info",
+                        "reason": "Không chia sẻ OTP cho ai.",
+                        "source_role": "ROLE_DEFENDER",
+                    }
+                ],
+            },
+        },
+    )
     monkeypatch.setattr(api, "router_instance", low_router)
 
     low_resp = client.post("/api/v1/scan", json={"content": low_msg, "check_type": "SMS"})
@@ -614,8 +648,7 @@ def test_end_to_end_scan_council_unknown_and_zero_extra_llm_calls(monkeypatch):
         "latency_ms": 4.0,
         "matched_cues": [],
     }
-    for attr in ("openrouter_api_key", "openai_api_key", "anthropic_api_key", "groq_api_key"):
-        setattr(router.council, attr, "")
+    router.council.openrouter_api_key = ""
     router.council.gemini_api_key = "test-gemini-key"
     monkeypatch.setattr(
         router.url_signals.phishtank,

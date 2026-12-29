@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import unicodedata
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
@@ -130,6 +131,7 @@ class Tier2CacheManager:
         default_sms_ttl_days: int = 30,
         default_url_ttl_days: int = 3,
         default_unknown_ttl_hours: int = 24,
+        max_memory_entries: int = 2048,
     ):
         self.database_url = database_url or os.getenv(
             "DATABASE_URL",
@@ -138,9 +140,20 @@ class Tier2CacheManager:
         self.default_sms_ttl_days = default_sms_ttl_days
         self.default_url_ttl_days = default_url_ttl_days
         self.default_unknown_ttl_hours = default_unknown_ttl_hours
-        self._memory_cache: Dict[str, Dict[str, Any]] = {}
+        self.max_memory_entries = max(1, int(max_memory_entries))
+        self._memory_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._inflight: Dict[str, threading.Event] = {}
         self._lock = threading.Lock()
+
+    def _put_memory_locked(self, key: str, entry: Dict[str, Any], now: datetime) -> None:
+        self._memory_cache[key] = entry
+        self._memory_cache.move_to_end(key)
+        if len(self._memory_cache) > self.max_memory_entries:
+            expired_keys = [k for k, v in self._memory_cache.items() if v["expires_at"] <= now]
+            for k in expired_keys:
+                del self._memory_cache[k]
+            while len(self._memory_cache) > self.max_memory_entries:
+                self._memory_cache.popitem(last=False)
 
     def _now(self) -> datetime:
         return datetime.now(timezone.utc)
@@ -184,6 +197,36 @@ class Tier2CacheManager:
         if event is not None:
             event.set()
 
+    def lookup_memory(
+        self,
+        input_type: str,
+        content: str,
+        model_version: str = DEFAULT_MODEL_VERSION,
+        prompt_version: str = DEFAULT_PROMPT_VERSION,
+        policy_version: str = DEFAULT_POLICY_VERSION,
+    ) -> Optional[Dict[str, Any]]:
+        """Check only the in-process L1 LRU/TTL cache without opening a Postgres connection."""
+        import time
+        started = time.perf_counter()
+        exact_h = compute_exact_hash(content, input_type=input_type)
+        indicator_h = compute_indicator_hash(content, input_type=input_type)
+        key = self._cache_key(input_type, exact_h, model_version, prompt_version, policy_version)
+        now = self._now()
+
+        with self._lock:
+            cached = self._memory_cache.get(key)
+            if cached:
+                if cached["expires_at"] > now:
+                    if (cached.get("indicator_hash") or "").strip() == indicator_h:
+                        cached["hit_count"] += 1
+                        self._memory_cache.move_to_end(key)
+                        elapsed_ms = (time.perf_counter() - started) * 1000.0
+                        logger.info(f"Tier-2 Cache Hit (Memory): exact_hash={exact_h[:12]}, hits={cached['hit_count']}")
+                        return self._format_cache_hit(cached, lookup_latency_ms=elapsed_ms)
+                else:
+                    del self._memory_cache[key]
+        return None
+
     def lookup(
         self,
         input_type: str,
@@ -198,24 +241,20 @@ class Tier2CacheManager:
         """
         import time
         started = time.perf_counter()
+        memory_hit = self.lookup_memory(
+            input_type=input_type,
+            content=content,
+            model_version=model_version,
+            prompt_version=prompt_version,
+            policy_version=policy_version,
+        )
+        if memory_hit is not None:
+            return memory_hit
+
         exact_h = compute_exact_hash(content, input_type=input_type)
         indicator_h = compute_indicator_hash(content, input_type=input_type)
         key = self._cache_key(input_type, exact_h, model_version, prompt_version, policy_version)
         now = self._now()
-
-        # 1. Check memory cache first
-        with self._lock:
-            cached = self._memory_cache.get(key)
-            if cached:
-                if cached["expires_at"] > now:
-                    # Invariant: Indicator hash must match
-                    if (cached.get("indicator_hash") or "").strip() == indicator_h:
-                        cached["hit_count"] += 1
-                        elapsed_ms = (time.perf_counter() - started) * 1000.0
-                        logger.info(f"Tier-2 Cache Hit (Memory): exact_hash={exact_h[:12]}, hits={cached['hit_count']}")
-                        return self._format_cache_hit(cached, lookup_latency_ms=elapsed_ms)
-                else:
-                    del self._memory_cache[key]
 
         # 2. Check Postgres DB if available
         try:
@@ -224,7 +263,7 @@ class Tier2CacheManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT id, verdict, risk_level, confidence, routing_path, ai_snapshot, indicator_hash, hit_count, created_at
+                        SELECT id, verdict, risk_level, confidence, routing_path, ai_snapshot, indicator_hash, hit_count, created_at, expires_at
                         FROM ai_analysis_cache
                         WHERE input_type = %s AND exact_hash = %s
                           AND model_version = %s AND prompt_version = %s AND policy_version = %s
@@ -235,22 +274,30 @@ class Tier2CacheManager:
                     )
                     row = cur.fetchone()
                     if row:
-                        cid, verdict, risk_level, confidence, routing_path, ai_snapshot, stored_ind_h, hit_count, created_at = row
+                        cid, verdict, risk_level, confidence, routing_path, ai_snapshot, stored_ind_h, hit_count, created_at, expires_at = row
                         if (stored_ind_h or "").strip() == indicator_h:
                             cur.execute("UPDATE ai_analysis_cache SET hit_count = hit_count + 1 WHERE id = %s", (cid,))
                             conn.commit()
                             elapsed_ms = (time.perf_counter() - started) * 1000.0
                             logger.info(f"Tier-2 Cache Hit (Postgres): id={cid}, hits={hit_count + 1}")
                             item = {
+                                "input_type": input_type,
+                                "exact_hash": exact_h,
+                                "indicator_hash": indicator_h,
                                 "verdict": verdict,
                                 "risk_level": risk_level,
                                 "confidence": float(confidence),
                                 "routing_path": routing_path,
                                 "snapshot": ai_snapshot or {},
                                 "model_version": model_version,
+                                "prompt_version": prompt_version,
+                                "policy_version": policy_version,
                                 "hit_count": hit_count + 1,
                                 "created_at": created_at,
+                                "expires_at": expires_at,
                             }
+                            with self._lock:
+                                self._put_memory_locked(key, item, now)
                             return self._format_cache_hit(item, lookup_latency_ms=elapsed_ms)
         except Exception as exc:
             logger.warning("Tier-2 Cache Postgres lookup failed (falling back to memory): %s", exc)
@@ -301,24 +348,28 @@ class Tier2CacheManager:
             "tier2_telemetry": raw_result.get("tier2_telemetry"),
         }
 
-        # 1. Save to memory cache
+        # 1. Save to bounded L1 LRU memory cache
         with self._lock:
-            self._memory_cache[key] = {
-                "input_type": input_type,
-                "exact_hash": exact_h,
-                "indicator_hash": indicator_h,
-                "verdict": verdict,
-                "risk_level": risk_level,
-                "confidence": confidence,
-                "routing_path": routing_path,
-                "snapshot": snapshot,
-                "model_version": model_version,
-                "prompt_version": prompt_version,
-                "policy_version": policy_version,
-                "hit_count": 0,
-                "created_at": now,
-                "expires_at": expires_at,
-            }
+            self._put_memory_locked(
+                key,
+                {
+                    "input_type": input_type,
+                    "exact_hash": exact_h,
+                    "indicator_hash": indicator_h,
+                    "verdict": verdict,
+                    "risk_level": risk_level,
+                    "confidence": confidence,
+                    "routing_path": routing_path,
+                    "snapshot": snapshot,
+                    "model_version": model_version,
+                    "prompt_version": prompt_version,
+                    "policy_version": policy_version,
+                    "hit_count": 0,
+                    "created_at": now,
+                    "expires_at": expires_at,
+                },
+                now,
+            )
 
         # 2. Save to Postgres DB if available
         try:

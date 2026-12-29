@@ -21,12 +21,13 @@ def scan_stack(monkeypatch):
             "text": "Verified reference evidence",
         }], {"status": "USED", "sources": [], "cited_chunk_ids": []})
         router = TwoTierRouter(rag_retriever=retriever)
+        assert registry.call_count == 0
+        router.tier2_registry = registry.return_value
     classifier.return_value.predict.return_value = {
         "label": "HAM", "class_id": 0, "confidence": 0.636,
         "calibrated_scam_prob": 0.364, "latency_ms": 1,
     }
-    for key in ("openrouter_api_key", "openai_api_key", "anthropic_api_key", "groq_api_key"):
-        setattr(router.council, key, "")
+    router.council.openrouter_api_key = ""
     router.council.gemini_api_key = "test-key"
     provider = AsyncMock(return_value={
         "vote": "SCAM-RISK", "scam_prob": 0.9, "confidence": 0.9,

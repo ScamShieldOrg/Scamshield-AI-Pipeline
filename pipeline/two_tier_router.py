@@ -26,6 +26,7 @@ from .sensitive_highlights import (
 from .url_signals import UrlSignals, council_evidence, extract_urls
 from .deterministic_features import should_escalate_tier1_guardrail
 from .rag import RagRetriever, normalize_tier2_input, format_rag_evidence, MODEL_NAME, MODEL_REVISION
+from .tier2_cache import Tier2CacheManager
 from .prompt_logging import log_tier2_prompt
 
 logger = logging.getLogger("ScamShield.TwoTierRouter")
@@ -153,6 +154,11 @@ class TwoTierRouter:
     2-Tier Cascaded Router for Real-Time Scam Message Classification.
     """
 
+    cache_manager: Optional[Tier2CacheManager] = None
+    _tier2_registry: Optional[ModelRegistry] = None
+    _api_key: Optional[str] = None
+    _config_path: Optional[str] = None
+
     def __init__(
         self,
         confidence_threshold: float = 0.90,
@@ -163,6 +169,7 @@ class TwoTierRouter:
         tier1_cost_alpha: float = 5.0,
         use_council: bool = True,
         rag_retriever: Optional[RagRetriever] = None,
+        cache_manager: Optional[Tier2CacheManager] = None,
     ):
         """
         Initialize the 2-Tier Router.
@@ -175,26 +182,75 @@ class TwoTierRouter:
             tier1_temperature: Temperature Scaling parameter for Tier 1.
             tier1_cost_alpha: WBCE penalty alpha for Tier 1.
             use_council: Whether to escalate to Consolidated 3-Agent Forensic Council (default True).
+            rag_retriever: Optional RAG retriever for Tier-2 grounding.
+            cache_manager: Optional Tier-2 cache manager invoked only after Tier-1 escalation.
         """
         self.tau = confidence_threshold
         self.use_council = use_council
+        self._api_key = api_key
+        self._config_path = config_path
         self.url_signals = UrlSignals()
         self.rag_retriever = rag_retriever
+        self.cache_manager = cache_manager
         self.tier1_classifier = LocalPhoBERTClassifier(
             temperature=tier1_temperature,
             cost_alpha=tier1_cost_alpha,
         )
-        self.url_signals = UrlSignals()
-        self.tier2_registry = ModelRegistry(
-            api_key=api_key,
-            config_path=config_path,
-            auto_discover=True,
+        self._tier2_registry: Optional[ModelRegistry] = (
+            None
+            if use_council
+            else ModelRegistry(
+                api_key=api_key,
+                config_path=config_path,
+                auto_discover=True,
+            )
         )
         self.council = ForensicCouncil(config_path=council_config_path) if use_council else None
         mode_str = "Consolidated 3-Agent Forensic Council" if use_council else "Single Cloud LLM"
         logger.info(f"TwoTierRouter Initialized. Fallback Threshold (tau) = {self.tau:.2f} | Tier-2 Mode: {mode_str}")
 
-    def classify(self, message: str, force_tier2: bool = False, check_type: str = "SMS") -> Dict[str, Any]:
+    @property
+    def tier2_registry(self) -> ModelRegistry:
+        """Lazily initialize ModelRegistry so startup avoids unnecessary Gemini discovery when council is active."""
+        if self._tier2_registry is None:
+            self._tier2_registry = ModelRegistry(
+                api_key=self._api_key,
+                config_path=self._config_path,
+                auto_discover=True,
+            )
+        return self._tier2_registry
+
+    @tier2_registry.setter
+    def tier2_registry(self, value: Optional[ModelRegistry]) -> None:
+        self._tier2_registry = value
+
+    def _cache_versions(self) -> tuple[str, str, str]:
+        if self.use_council and self.council is not None:
+            raw_ver = getattr(self.council, "council_version", None)
+            model_ver = raw_ver if isinstance(raw_ver, str) and raw_ver else "ForensicCouncil-v2.0"
+            rules = getattr(self.council, "consensus_rules", None)
+            scam_thresh = rules.get("scam_risk_threshold", 0.60) if isinstance(rules, dict) else 0.60
+            low_thresh = rules.get("low_risk_threshold", 0.40) if isinstance(rules, dict) else 0.40
+            return (
+                model_ver,
+                COUNCIL_PROMPT_VERSION,
+                f"tau={self.tau:.2f};scam={scam_thresh};low={low_thresh}",
+            )
+        return (
+            "SingleCloudLLM",
+            SYSTEM_PROMPT_TIER_2_VERSION,
+            f"tau={self.tau:.2f}",
+        )
+
+    def classify(
+        self,
+        message: str,
+        force_tier2: bool = False,
+        check_type: str = "SMS",
+        *,
+        use_cache: bool = True,
+        scan_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Process and classify an incoming message through the 2-Tier Architecture.
 
@@ -326,12 +382,115 @@ class TwoTierRouter:
             }
 
         # -------------------------------------------------------------
-        # Case B: Escalate to Tier 2 (Dynamic Cloud Fallback)
+        # Case B: Escalate to Tier 2 (Cache -> Single-Flight -> Cloud)
         # Reason: Ambiguous case (Confidence < tau) or forced audit
         # -------------------------------------------------------------
         fallback_trigger = ("FORCED_AUDIT" if force_tier2 else "URL_THREAT_CONFLICT" if url_conflict
                             else guardrail_reason if guardrail_reason
                             else f"LOW_CONFIDENCE ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%)")
+
+        cache_input_type = "MESSAGE"
+        model_ver, prompt_ver, policy_ver = self._cache_versions()
+        cache_enabled = self.cache_manager is not None and use_cache
+        inflight_key: Optional[str] = None
+        is_leader = False
+
+        if cache_enabled and not force_tier2:
+            try:
+                cached_hit = self.cache_manager.lookup(
+                    input_type=cache_input_type,
+                    content=message,
+                    model_version=model_ver,
+                    prompt_version=prompt_ver,
+                    policy_version=policy_ver,
+                )
+            except Exception as e:
+                logger.warning(f"Tier-2 cache lookup failed: {e}")
+                cached_hit = None
+            if cached_hit is not None:
+                return cached_hit
+
+            inflight_key, is_leader, inflight_event = self.cache_manager.acquire_inflight(
+                input_type=cache_input_type,
+                content=message,
+                model_version=model_ver,
+                prompt_version=prompt_ver,
+                policy_version=policy_ver,
+            )
+            if not is_leader:
+                logger.info("Tier-2 Single-Flight: waiting for in-flight analysis to finish...")
+                inflight_event.wait(timeout=45.0)
+                try:
+                    cached_hit = self.cache_manager.lookup(
+                        input_type=cache_input_type,
+                        content=message,
+                        model_version=model_ver,
+                        prompt_version=prompt_ver,
+                        policy_version=policy_ver,
+                    )
+                except Exception as e:
+                    logger.warning(f"Cache lookup after single-flight wait failed: {e}")
+                    cached_hit = None
+                if cached_hit is not None:
+                    return cached_hit
+            else:
+                # Close the sub-millisecond in-process race window via L1 memory only (0 DB calls).
+                memory_hit = self.cache_manager.lookup_memory(
+                    input_type=cache_input_type,
+                    content=message,
+                    model_version=model_ver,
+                    prompt_version=prompt_ver,
+                    policy_version=policy_ver,
+                )
+                if memory_hit is not None:
+                    self.cache_manager.release_inflight(inflight_key)
+                    return memory_hit
+
+        try:
+            result = self._execute_tier2(
+                message=message,
+                start_overall=start_overall,
+                tier1_summary=tier1_summary,
+                t1_confidence=t1_confidence,
+                url_conflict=url_conflict,
+                tier2_url_evidence=tier2_url_evidence,
+                fallback_trigger=fallback_trigger,
+            )
+            is_degraded = bool((result.get("tier2_telemetry") or {}).get("degraded_fallback"))
+            if (
+                cache_enabled
+                and result.get("routing_path") in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK")
+                and result.get("final_label") != "UNKNOWN"
+                and not is_degraded
+            ):
+                try:
+                    payload_to_store = {**result, "scan_id": scan_id} if scan_id else result
+                    self.cache_manager.store(
+                        input_type=cache_input_type,
+                        content=message,
+                        raw_result=payload_to_store,
+                        model_version=model_ver,
+                        prompt_version=prompt_ver,
+                        policy_version=policy_ver,
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to store Tier-2 analysis in cache: {e}")
+            return result
+        finally:
+            if is_leader and inflight_key is not None and self.cache_manager is not None:
+                self.cache_manager.release_inflight(inflight_key)
+
+    def _execute_tier2(
+        self,
+        *,
+        message: str,
+        start_overall: float,
+        tier1_summary: Dict[str, Any],
+        t1_confidence: float,
+        url_conflict: bool,
+        tier2_url_evidence: List[Dict[str, Any]],
+        fallback_trigger: str,
+    ) -> Dict[str, Any]:
         # Prepare one request-local context shared by retrieval and both cloud paths.
         tier2_input = normalize_tier2_input(message)
         rag_chunks = []
@@ -351,7 +510,10 @@ class TwoTierRouter:
             logger.info(f"Escalating message to Tier 2 Forensic Council. Reason: {fallback_trigger}")
             try:
                 council_res = self.council.evaluate_sync(
-                    tier2_input.message, url_evidence=tier2_url_evidence, rag_evidence=rag_prompt,
+                    tier2_input.message,
+                    sanitize_pii=False,
+                    url_evidence=tier2_url_evidence,
+                    rag_evidence=rag_prompt,
                 )
                 cited_ids = filter_cited_chunk_ids(council_res.get("cited_chunk_ids"), rag_prompt)
                 c_label, c_risk, c_explanation, grounding_status = _enforce_rag_grounding(

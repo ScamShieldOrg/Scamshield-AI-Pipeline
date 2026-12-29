@@ -215,3 +215,120 @@ def test_single_flight_deduplicates_concurrent_identical_requests():
     assert released[0] is not None
     assert released[0]["final_label"] == "UNKNOWN"
     assert released[0]["routing_path"] == "CACHE_HIT_TIER_2"
+
+
+def test_memory_cache_enforces_lru_bound():
+    cache = Tier2CacheManager(max_memory_entries=2)
+    base_res = {
+        "routing_path": "TIER_2_FORENSIC_COUNCIL",
+        "final_label": "LOW-RISK",
+        "is_scam": False,
+        "final_confidence": 0.91,
+        "risk_level": "LOW",
+        "explanation": "Safe",
+    }
+
+    cache.store("MESSAGE", "msg-1", base_res)
+    cache.store("MESSAGE", "msg-2", base_res)
+    # Touch msg-1 so msg-2 becomes LRU
+    assert cache.lookup_memory("MESSAGE", "msg-1") is not None
+    cache.store("MESSAGE", "msg-3", base_res)
+
+    assert len(cache._memory_cache) == 2
+    assert cache.lookup_memory("MESSAGE", "msg-1") is not None
+    assert cache.lookup_memory("MESSAGE", "msg-3") is not None
+    assert cache.lookup_memory("MESSAGE", "msg-2") is None
+
+
+def test_postgres_hit_backfills_l1_memory(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+
+    cache = Tier2CacheManager()
+    content = "Tin nhan kiem tra backfill L1"
+    ind_h = compute_indicator_hash(content, input_type="MESSAGE")
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(days=30)
+
+    cur = MagicMock()
+    cur.fetchone.return_value = (
+        42, "SCAM_RISK", "HIGH", 0.95, "TIER_2_FORENSIC_COUNCIL",
+        {"scam_type": "Phishing", "explanation": "Backfilled"},
+        ind_h, 3, now, expires,
+    )
+    conn = MagicMock()
+    conn.__enter__.return_value.cursor.return_value.__enter__.return_value = cur
+    connect_mock = MagicMock(return_value=conn)
+    monkeypatch.setattr("psycopg.connect", connect_mock)
+
+    hit1 = cache.lookup("MESSAGE", content)
+    assert hit1 is not None
+    assert hit1["hit_count"] == 4
+    assert connect_mock.call_count == 1
+
+    # Second lookup must be served from L1 memory without touching Postgres again
+    hit2 = cache.lookup("MESSAGE", content)
+    assert hit2 is not None
+    assert hit2["hit_count"] == 5
+    assert connect_mock.call_count == 1
+
+
+def test_router_skips_cache_on_tier1_fastpath_and_caches_tier2_with_dynamic_versions():
+    from unittest.mock import MagicMock, patch
+    from pipeline.two_tier_router import TwoTierRouter, COUNCIL_PROMPT_VERSION
+
+    cache = MagicMock(spec=Tier2CacheManager)
+    cache.lookup.return_value = None
+    cache.lookup_memory.return_value = None
+    cache.acquire_inflight.return_value = ("k1", True, MagicMock())
+
+    with patch("pipeline.two_tier_router.LocalPhoBERTClassifier") as mock_t1, \
+         patch("pipeline.two_tier_router.ModelRegistry") as mock_reg:
+        router = TwoTierRouter(use_council=True, cache_manager=cache)
+        # Lazy init: ModelRegistry must not be instantiated at startup when council is active
+        assert mock_reg.call_count == 0
+        assert router._tier2_registry is None
+
+    # 1. Tier-1 fast-path must NOT touch Tier-2 cache or single-flight at all
+    mock_t1.return_value.predict.return_value = {
+        "label": "HAM", "class_id": 0, "confidence": 0.98,
+        "calibrated_scam_prob": 0.02, "latency_ms": 10.0, "matched_cues": [],
+    }
+    fast_res = router.classify("Ma OTP giao dich cua ban la 123456.")
+    assert fast_res["routing_path"] == "TIER_1_DIRECT_FASTPATH"
+    cache.lookup.assert_not_called()
+    cache.acquire_inflight.assert_not_called()
+
+    # 2. Tier-2 escalation calls lookup once (no double Postgres lookup), passes sanitize_pii=False,
+    #    and stores with dynamic council_version + prompt_version + policy_version
+    mock_t1.return_value.predict.return_value = {
+        "label": "REVIEW", "class_id": 0, "confidence": 0.55,
+        "calibrated_scam_prob": 0.45, "latency_ms": 12.0, "matched_cues": [],
+    }
+    council_reply = {
+        "final_label": "SCAM-RISK",
+        "consensus_scam_prob": 0.88,
+        "risk_level": "HIGH",
+        "scam_type": "Mạo danh ngân hàng",
+        "unified_rationale": "Phát hiện giả mạo.",
+        "early_exit_triggered": False,
+        "defender_intervened": False,
+        "total_latency_ms": 300.0,
+        "estimated_council_cost_usd": 0.0004,
+        "specialist_votes": {},
+        "cited_chunk_ids": [],
+        "council_deliberation": {},
+    }
+    with patch.object(router.council, "evaluate_sync", return_value=council_reply) as mock_eval:
+        t2_res = router.classify("Tai khoan bi khoa, cap nhat sinh trac hoc.", scan_id="SC-1")
+
+    assert t2_res["routing_path"] == "TIER_2_FORENSIC_COUNCIL"
+    assert mock_eval.call_args.kwargs["sanitize_pii"] is False
+    assert cache.lookup.call_count == 1
+    assert cache.lookup_memory.call_count == 1
+    assert cache.store.call_count == 1
+    store_kwargs = cache.store.call_args.kwargs
+    assert store_kwargs["model_version"] == router.council.council_version
+    assert store_kwargs["prompt_version"] == COUNCIL_PROMPT_VERSION
+    assert "tau=0.90" in store_kwargs["policy_version"]
+    cache.release_inflight.assert_called_once_with("k1")

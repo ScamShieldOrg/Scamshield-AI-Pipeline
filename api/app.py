@@ -184,11 +184,12 @@ def startup_event():
                 logger.warning("RAG unavailable at startup: %s", type(rag_error).__name__)
         router_instance = TwoTierRouter(
             confidence_threshold=float(os.getenv("TIER1_CONFIDENCE_THRESHOLD", "0.90")),
-            api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+            api_key=os.getenv("GEMINI_API_KEY"),
             config_path=os.path.join(ROOT_DIR, "config", "gemini_models.yaml"),
             council_config_path=os.path.join(ROOT_DIR, "config", "council_registry.yaml"),
             use_council=os.getenv("USE_COUNCIL", "true").lower() == "true",
             rag_retriever=rag_retriever,
+            cache_manager=cache_manager,
         )
         if router_instance.council is not None and os.getenv("DISABLE_PROVIDER_HEALTH_PROBE", "false").lower() != "true":
             router_instance.council.start_background_probe()
@@ -342,88 +343,22 @@ def scan_message(req: ScanRequest):
         )
 
     content_to_scan = req.content
-    cache_input_type = "URL" if req.check_type == "URL" else "MESSAGE"
     scan_id = f"SC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
-    # GĐ5: Kiểm tra Cache Tier-2 + Single-flight lock trước khi gọi Cloud tốn kém
-    cached_hit = None
-    if not req.force_tier2:
-        try:
-            cached_hit = cache_manager.lookup(
-                input_type=cache_input_type,
-                content=content_to_scan,
-            )
-        except Exception as e:
-            logger.warning(f"Cache lookup failed: {e}")
-
-    if cached_hit:
-        raw_res = cached_hit
-    else:
-        inflight_key = None
-        is_leader = False
-        if not req.force_tier2:
-            inflight_key, is_leader, inflight_event = cache_manager.acquire_inflight(
-                input_type=cache_input_type,
-                content=content_to_scan,
-            )
-            if not is_leader:
-                logger.info("Tier-2 Single-Flight: waiting for in-flight analysis to finish...")
-                inflight_event.wait(timeout=45.0)
-                try:
-                    cached_hit = cache_manager.lookup(
-                        input_type=cache_input_type,
-                        content=content_to_scan,
-                    )
-                except Exception as e:
-                    logger.warning(f"Cache lookup after single-flight wait failed: {e}")
-
-        if cached_hit:
-            raw_res = cached_hit
-        else:
-            try:
-                if is_leader:
-                    try:
-                        cached_hit = cache_manager.lookup(
-                            input_type=cache_input_type,
-                            content=content_to_scan,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Cache re-check failed: {e}")
-
-                if cached_hit:
-                    raw_res = cached_hit
-                else:
-                    try:
-                        raw_res = router_instance.classify(
-                            content_to_scan,
-                            force_tier2=req.force_tier2,
-                            check_type=req.check_type,
-                        )
-                    except Exception as e:
-                        logger.error(f"Inference error during scan: {e}", exc_info=True)
-                        return JSONResponse(
-                            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                            content={"status": "error", "data": None, "error": f"Model inference failed: {str(e)}"},
-                        )
-
-                    # GĐ5: Lưu kết quả Tier 2 thành công vào Cache (chỉ lưu kết quả xác định, không lưu UNKNOWN hoặc DEGRADED_FALLBACK)
-                    is_degraded = bool((raw_res.get("tier2_telemetry") or {}).get("degraded_fallback"))
-                    if (
-                        raw_res.get("routing_path") in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK")
-                        and raw_res.get("final_label") != "UNKNOWN"
-                        and not is_degraded
-                    ):
-                        try:
-                            cache_manager.store(
-                                input_type=cache_input_type,
-                                content=content_to_scan,
-                                raw_result={**raw_res, "scan_id": scan_id},
-                            )
-                        except Exception as e:
-                            logger.warning(f"Failed to store Tier-2 analysis in cache: {e}")
-            finally:
-                if is_leader and inflight_key is not None:
-                    cache_manager.release_inflight(inflight_key)
+    try:
+        raw_res = router_instance.classify(
+            content_to_scan,
+            force_tier2=req.force_tier2,
+            check_type=req.check_type,
+            use_cache=True,
+            scan_id=scan_id,
+        )
+    except Exception as e:
+        logger.error(f"Inference error during scan: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"status": "error", "data": None, "error": f"Model inference failed: {str(e)}"},
+        )
 
     is_scam = raw_res.get("is_scam", False)
     confidence = float(raw_res.get("final_confidence", 0.0))
@@ -622,7 +557,12 @@ def scan_message_raw(req: ScanRequest):
     """Debug endpoint returning exact internal router output dictionary."""
     if not router_instance:
         raise HTTPException(status_code=503, detail="AI Engine not initialized")
-    return router_instance.classify(req.content, force_tier2=req.force_tier2, check_type=req.check_type)
+    return router_instance.classify(
+        req.content,
+        force_tier2=req.force_tier2,
+        check_type=req.check_type,
+        use_cache=False,
+    )
 
 
 @app.post("/api/v1/rag/refresh")
