@@ -32,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any, Tuple, Set
 import yaml
+import httpx
 import requests
 from dotenv import load_dotenv
 from pipeline.pii_sanitizer import MessagePIISanitizer
@@ -370,6 +371,10 @@ class ForensicCouncil:
         self.health_probe_interval_seconds = float(exec_policy.get("health_probe_interval_seconds", 60.0))
         self.health_probe_timeout_seconds = float(exec_policy.get("health_probe_timeout_seconds", 6.0))
         self.temperature_default = float(exec_policy.get("temperature_default", 0.1))
+        self.max_tokens_default = int(exec_policy.get("max_tokens_default", 1024))
+        self.max_tokens_reasoning = int(exec_policy.get("max_tokens_reasoning", 2048))
+        self._async_client: Optional[httpx.AsyncClient] = None
+        self._async_client_loop: Optional[asyncio.AbstractEventLoop] = None
 
         # API Keys & URLs (OpenRouter + Gemini only)
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY") or ""
@@ -399,6 +404,33 @@ class ForensicCouncil:
     def stop_background_probe(self):
         """Stop background provider health probing."""
         self.health_monitor.stop()
+
+    def _get_async_client(self) -> httpx.AsyncClient:
+        """Return a pooled httpx.AsyncClient bound to the current running event loop."""
+        loop = asyncio.get_running_loop()
+        if (
+            self._async_client is not None
+            and not self._async_client.is_closed
+            and self._async_client_loop is loop
+        ):
+            return self._async_client
+        self._async_client = httpx.AsyncClient(
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=30.0,
+            ),
+        )
+        self._async_client_loop = loop
+        return self._async_client
+
+    async def aclose(self) -> None:
+        """Close the shared async HTTP client cleanly."""
+        client = self._async_client
+        self._async_client = None
+        self._async_client_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     def _load_config(self) -> Dict[str, Any]:
         try:
@@ -437,25 +469,22 @@ class ForensicCouncil:
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "generationConfig": {
                 "temperature": self.temperature_default,
+                "maxOutputTokens": self.max_tokens_default,
                 "responseMimeType": "application/json",
             }
         }
 
-        loop = asyncio.get_event_loop()
         req_timeout = max(1.0, float(self.timeout_per_agent_seconds))
-
-        def _sync_post():
-            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
-            try:
-                resp.raise_for_status()
-            except requests.HTTPError as exc:
-                detail = (getattr(resp, "text", "") or "").strip()[:300]
-                if detail:
-                    raise requests.HTTPError(f"{exc} | {detail}", response=resp) from exc
-                raise
-            return resp.json()
-
-        data = await loop.run_in_executor(None, _sync_post)
+        client = self._get_async_client()
+        resp = await client.post(url, headers=headers, json=payload, timeout=req_timeout)
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = (getattr(resp, "text", "") or "").strip()[:300]
+            if detail:
+                raise httpx.HTTPStatusError(f"{exc} | {detail}", request=exc.request, response=resp) from exc
+            raise
+        data = resp.json()
         raw_text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
         if raw_text.startswith("```json"):
             raw_text = raw_text.replace("```json", "").replace("```", "").strip()
@@ -475,6 +504,7 @@ class ForensicCouncil:
             "Content-Type": "application/json",
             "X-Title": "ScamShield-VN",
         }
+        max_tokens = self.max_tokens_reasoning if reasoning else self.max_tokens_default
         payload: Dict[str, Any] = {
             "model": or_model,
             "messages": [
@@ -482,28 +512,24 @@ class ForensicCouncil:
                 {"role": "user", "content": prompt},
             ],
             "temperature": self.temperature_default,
-            "max_tokens": 2048,
+            "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
             "stream": False,
         }
         if reasoning:
             payload["reasoning"] = reasoning
 
-        loop = asyncio.get_event_loop()
         req_timeout = max(1.0, float(self.timeout_per_agent_seconds))
-
-        def _sync_post():
-            resp = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
-            try:
-                resp.raise_for_status()
-            except requests.HTTPError as exc:
-                detail = (getattr(resp, "text", "") or "").strip()[:300]
-                if detail:
-                    raise requests.HTTPError(f"{exc} | {detail}", response=resp) from exc
-                raise
-            return resp.json()
-
-        data = await loop.run_in_executor(None, _sync_post)
+        client = self._get_async_client()
+        resp = await client.post(url, headers=headers, json=payload, timeout=req_timeout)
+        try:
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = (getattr(resp, "text", "") or "").strip()[:300]
+            if detail:
+                raise httpx.HTTPStatusError(f"{exc} | {detail}", request=exc.request, response=resp) from exc
+            raise
+        data = resp.json()
         raw_text = data["choices"][0]["message"]["content"].strip()
         if raw_text.startswith("```json"):
             raw_text = raw_text.replace("```json", "").replace("```", "").strip()
@@ -967,18 +993,42 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                     }
                 completed_results.append(res)
 
-            # Check for Early-Exit Fast Path (only when all completed agents are live SUCCESS, never DEGRADED_FALLBACK)
-            if early_exit_enabled and len(completed_results) >= early_exit_threshold:
-                all_live = all(r.get("status") == "SUCCESS" for r in completed_results)
-                scam_votes = sum(1 for r in completed_results if r["vote"] == "SCAM-RISK")
-                ham_votes = sum(1 for r in completed_results if r["vote"] == "LOW-RISK")
-                if all_live and (scam_votes >= early_exit_threshold or ham_votes >= early_exit_threshold):
+            # Early-Exit Fast Path (only live SUCCESS agents, never DEGRADED_FALLBACK)
+            if early_exit_enabled:
+                # 2-0 Investigator Early-Exit: when both investigators unanimously agree on strong
+                # SCAM-RISK (>= 0.75), Defender veto is suppressed by consensus rules, so cancel Defender immediately.
+                investigator_results = [
+                    r for r in completed_results
+                    if r.get("role_key") in {"cyber_financial_analyst", "psycholinguistic_slang_profiler"}
+                    or r.get("role_id") in {"ROLE_CYBER_BANK", "ROLE_PSYCHO_TEENCODE"}
+                ]
+                if (
+                    len(investigator_results) == 2
+                    and all(
+                        r.get("status") == "SUCCESS"
+                        and r.get("vote") == "SCAM-RISK"
+                        and float(r.get("scam_prob", 0.0)) >= 0.75
+                        for r in investigator_results
+                    )
+                ):
                     early_exit_triggered = True
                     logger.info(
-                        f"Early-Exit Supermajority reached ({scam_votes} SCAM-RISK vs {ham_votes} LOW-RISK out of {len(completed_results)}). "
-                        f"Resolving early to optimize latency."
+                        "Early-Exit 2-0 Investigator consensus reached (both SCAM-RISK >= 0.75). "
+                        "Cancelling pending Public Defender to cut tail latency."
                     )
                     break
+
+                if len(completed_results) >= early_exit_threshold:
+                    all_live = all(r.get("status") == "SUCCESS" for r in completed_results)
+                    scam_votes = sum(1 for r in completed_results if r["vote"] == "SCAM-RISK")
+                    ham_votes = sum(1 for r in completed_results if r["vote"] == "LOW-RISK")
+                    if all_live and (scam_votes >= early_exit_threshold or ham_votes >= early_exit_threshold):
+                        early_exit_triggered = True
+                        logger.info(
+                            f"Early-Exit Supermajority reached ({scam_votes} SCAM-RISK vs {ham_votes} LOW-RISK out of {len(completed_results)}). "
+                            f"Resolving early to optimize latency."
+                        )
+                        break
 
         # Cancel any unfinished tasks (due to early exit or hard overall timeout)
         if pending_tasks:
@@ -1187,14 +1237,20 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                       *, sanitize_pii: bool = True,
                       url_evidence: Optional[List[Dict[str, Any]]] = None,
                       rag_evidence: str = "") -> Dict[str, Any]:
-        """Synchronous wrapper for integration with standard pipelines."""
-        return asyncio.run(self.evaluate_council(
-            message,
-            active_roles=active_roles,
-            sanitize_pii=sanitize_pii,
-            url_evidence=url_evidence,
-            rag_evidence=rag_evidence,
-        ))
+        """Synchronous wrapper for CLI/scripts/tests; closes its throwaway loop's async HTTP client cleanly."""
+        async def _run() -> Dict[str, Any]:
+            try:
+                return await self.evaluate_council(
+                    message,
+                    active_roles=active_roles,
+                    sanitize_pii=sanitize_pii,
+                    url_evidence=url_evidence,
+                    rag_evidence=rag_evidence,
+                )
+            finally:
+                await self.aclose()
+
+        return asyncio.run(_run())
 
 
 if __name__ == "__main__":

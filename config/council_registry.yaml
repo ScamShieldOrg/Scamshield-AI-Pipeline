@@ -20,6 +20,8 @@ execution_policy:
   health_probe_interval_seconds: 60.0
   health_probe_timeout_seconds: 6.0
   temperature_default: 0.1
+  max_tokens_default: 1024
+  max_tokens_reasoning: 2048
   provider_priority:
     - "openrouter"
     - "gemini"

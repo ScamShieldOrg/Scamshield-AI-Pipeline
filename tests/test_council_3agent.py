@@ -46,14 +46,13 @@ def test_strict_gemini_model_floor_enforcement():
     council = ForensicCouncil()
     council.gemini_api_key = "dummy_key"
 
-    with patch("requests.post") as mock_post:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "candidates": [{"content": {"parts": [{"text": '{"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9, "risk_level": "LOW", "key_cues": [], "analysis": "Safe"}'}]}}]
-        }
-        mock_post.return_value = mock_resp
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": '{"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9, "risk_level": "LOW", "key_cues": [], "analysis": "Safe"}'}]}}]
+    }
 
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
         # Call with forbidden gemini-1.5-flash -> Must be promoted to >= gemini-3.5-flash-lite
         res = asyncio.run(
             council._call_gemini_api(
@@ -490,14 +489,12 @@ def test_openrouter_probe_detects_zero_account_credits_and_rejects_truncated_jso
     assert results["openrouter"].detail == "insufficient_credits"
 
     # Truncated JSON from OpenRouter must raise ValueError instead of guessing LOW-RISK
-    with patch("requests.post") as mock_post:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = {
-            "choices": [{"message": {"content": '{\n  "role_id": "ROLE_PSYCHO_TEENCODE'}}]
-        }
-        mock_post.return_value = mock_resp
-
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "choices": [{"message": {"content": '{\n  "role_id": "ROLE_PSYCHO_TEENCODE'}}]
+    }
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
         with pytest.raises(ValueError, match="Invalid or truncated JSON"):
             asyncio.run(council._call_openrouter_api("gemini-3.5-flash", "msg", "sys"))
 
@@ -539,7 +536,7 @@ def test_all_providers_marked_down_by_probe_fails_open_and_heals():
 
 
 def test_openrouter_403_geo_restriction_only_trips_model_and_preserves_error_body():
-    import requests
+    import httpx
 
     council = ForensicCouncil()
     council.openrouter_api_key = "or-test-key"
@@ -550,17 +547,10 @@ def test_openrouter_403_geo_restriction_only_trips_model_and_preserves_error_bod
         '"metadata":{"failed_routing_step":"Gate Endpoints with Geo Restrictions"}}}'
     )
 
-    with patch("requests.post") as mock_post:
-        mock_resp = MagicMock()
-        mock_resp.status_code = 403
-        mock_resp.text = geo_body
-        mock_resp.raise_for_status.side_effect = requests.HTTPError(
-            "403 Client Error: Forbidden for url: https://openrouter.ai/api/v1/chat/completions",
-            response=mock_resp,
-        )
-        mock_post.return_value = mock_resp
-
-        with pytest.raises(requests.HTTPError, match="not available in your region"):
+    req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    mock_resp = httpx.Response(403, text=geo_body, request=req)
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp):
+        with pytest.raises(httpx.HTTPStatusError, match="not available in your region"):
             asyncio.run(council._call_openrouter_api("gpt-6.1-sol", "msg", "sys"))
 
     spec = council.specialists["cyber_financial_analyst"]
@@ -569,12 +559,10 @@ def test_openrouter_403_geo_restriction_only_trips_model_and_preserves_error_bod
     async def geo_blocked_except_deepseek(model, prompt, system_prompt):
         called_models.append(model)
         if "deepseek" not in model:
-            err_resp = MagicMock()
-            err_resp.status_code = 403
-            err_resp.text = geo_body
-            raise requests.HTTPError(
+            raise httpx.HTTPStatusError(
                 f"403 Client Error: Forbidden | {geo_body}",
-                response=err_resp,
+                request=req,
+                response=mock_resp,
             )
         return {
             "vote": "LOW-RISK",
@@ -594,4 +582,99 @@ def test_openrouter_403_geo_restriction_only_trips_model_and_preserves_error_bod
     assert "deepseek-v4.1-flash" in called_models
     assert council.circuit_breaker.is_available("provider:openrouter")
     assert not council.circuit_breaker.is_available("openrouter:gpt-6.1-sol")
+
+
+def test_max_tokens_split_between_standard_and_reasoning_models():
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    assert council.max_tokens_default == 1024
+    assert council.max_tokens_reasoning == 2048
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "choices": [{"message": {"content": '{"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9}'}}]
+    }
+
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
+        asyncio.run(council._call_openrouter_api("gpt-6.1-sol", "msg", "sys"))
+        assert mock_post.call_args.kwargs["json"]["max_tokens"] == 1024
+
+        asyncio.run(council._call_openrouter_api("gpt-5.6-sol-low", "msg", "sys"))
+        assert mock_post.call_args.kwargs["json"]["max_tokens"] == 2048
+
+
+def test_early_exit_2_0_investigators_cancels_slow_defender():
+    import time
+
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = ""
+    defender_cancelled = False
+
+    async def fake_execute(role_key, spec, message, **kwargs):
+        nonlocal defender_cancelled
+        if role_key == "public_defender_advocate":
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                defender_cancelled = True
+                raise
+            return {
+                "role_key": role_key, "role_id": "ROLE_DEFENDER", "display_name": "Defender",
+                "model_used": "gpt-5.6-sol-low", "weight": 0.30, "vote": "LOW-RISK",
+                "scam_prob": 0.10, "confidence": 0.90, "risk_level": "LOW",
+                "key_cues": [], "sensitive_phrases": [], "analysis": "Slow defender",
+                "cited_chunk_ids": [], "latency_ms": 5000.0, "api_calls_count": 1, "status": "SUCCESS",
+            }
+        await asyncio.sleep(0.02)
+        return {
+            "role_key": role_key, "role_id": spec["role_id"], "display_name": spec["display_name"],
+            "model_used": spec["primary_model"], "weight": spec["weight"], "vote": "SCAM-RISK",
+            "scam_prob": 0.90, "confidence": 0.92, "risk_level": "HIGH",
+            "key_cues": ["fake_url"], "sensitive_phrases": [], "analysis": "Strong phishing",
+            "cited_chunk_ids": [], "latency_ms": 20.0, "api_calls_count": 1, "status": "SUCCESS",
+        }
+
+    t0 = time.perf_counter()
+    with patch.object(council, "_execute_agent", side_effect=fake_execute):
+        res = council.evaluate_sync("Vietcombank bi khoa truy cap https://vcb-fake.xyz")
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.8
+    assert defender_cancelled is True
+    assert res["early_exit_triggered"] is True
+    assert res["active_council_size"] == 2
+    assert res["final_label"] == "SCAM-RISK"
+
+
+def test_early_exit_2_0_does_not_skip_defender_on_weak_scam():
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = ""
+
+    async def fake_execute(role_key, spec, message, **kwargs):
+        if role_key == "public_defender_advocate":
+            await asyncio.sleep(0.05)
+            return {
+                "role_key": role_key, "role_id": "ROLE_DEFENDER", "display_name": "Defender",
+                "model_used": "gpt-5.6-sol-low", "weight": 0.30, "vote": "LOW-RISK",
+                "scam_prob": 0.10, "confidence": 0.90, "risk_level": "LOW",
+                "key_cues": [], "sensitive_phrases": [], "analysis": "Valid OTP",
+                "cited_chunk_ids": [], "latency_ms": 50.0, "api_calls_count": 1, "status": "SUCCESS",
+            }
+        return {
+            "role_key": role_key, "role_id": spec["role_id"], "display_name": spec["display_name"],
+            "model_used": spec["primary_model"], "weight": spec["weight"], "vote": "SCAM-RISK",
+            "scam_prob": 0.62, "confidence": 0.65, "risk_level": "HIGH",
+            "key_cues": [], "sensitive_phrases": [], "analysis": "Weakly suspicious",
+            "cited_chunk_ids": [], "latency_ms": 10.0, "api_calls_count": 1, "status": "SUCCESS",
+        }
+
+    with patch.object(council, "_execute_agent", side_effect=fake_execute):
+        res = council.evaluate_sync("Tin nhan hoi nghi ngo nhung co the hop le")
+
+    assert res["early_exit_triggered"] is False
+    assert res["active_council_size"] == 3
+    assert res["defender_intervened"] is True
 
