@@ -1,10 +1,8 @@
 # ==============================================================================
 # ScamShield-VN: Consolidated 3-Agent Forensic Council Registry Configuration
 # ==============================================================================
-# Decoupled Multi-Provider Heterogeneous AI Council for Tier-2 Deep Forensic Analysis.
-# Consolidated from 5 agents to 3 agents via Occam's Razor & Empirical Ablation (McNemar p=0.0736).
-# Mitigates Alarm Fatigue (0.00% FPR) while reducing API calls and cost by 40%.
-# Reference Papers: MultiPhishGuard (2025), PoLL (2024), ChatEval (2024), NAACL (2025).
+# 3-Agent Tier-2 Forensic Council with Primary + Fallback model chain per seat
+# across OpenRouter and Google Gemini.
 # ==============================================================================
 
 council_metadata:
@@ -12,49 +10,40 @@ council_metadata:
   version: "2.0"
   architecture: "Multi-Provider Heterogeneous Consensus Panel"
   consensus_mode: "Weighted Borda & Public Defender Review"
-  council_size: 3
   early_exit_enabled: true
-  early_exit_threshold: 3  # 3-0 unanimous triggers instant exit
 
 execution_policy:
-  async_parallel: true
-  max_parallel_workers: 3
   timeout_per_agent_seconds: 15.0
   overall_timeout_seconds: 22.0
+  hedge_enabled: false
   hedge_delay_seconds: 4.0
   health_probe_interval_seconds: 60.0
   health_probe_timeout_seconds: 6.0
   temperature_default: 0.1
+  max_tokens_default: 1024
+  max_tokens_reasoning: 2048
   provider_priority:
     - "openrouter"
     - "gemini"
-    - "shopaikey"
 
 circuit_breaker:
   failure_threshold: 3
-  cooldown_seconds: 60  # 1 minute cooldown on provider HTTP 429 / 5xx
-  retry_attempts: 1
-  backoff_seconds: 0.5
+  cooldown_seconds: 60
 
 # ==============================================================================
-# The Active 3 Forensic Specialist Personas & Standby Priority Chains (Maker-Checker)
+# Active 3 Forensic Specialist Seats (Primary + Fallback Chain)
 # Seat A: Cyber-Financial Analyst (URL + Banking Protocol)
-# Seat B: Psycholinguistic & Slang Profiler (Social Engineering + Teencode Evasion)
-# Seat C: Public Defender Advocate (Devil's Advocate, Anti-Alarm-Fatigue Veto)
+# Seat B: Psycholinguistic & Slang Profiler (Social Engineering + Teencode)
+# Seat C: Public Defender Advocate (Devil's Advocate, Anti-False-Positive Veto)
 # ==============================================================================
 specialists:
-
-  # ----------------------------------------------------------------------------
-  # Seat 1 (Seat A): Cyber-Financial & Banking Security Analyst
-  # Consolidated from: cyber_threat_url_inspector + banking_protocol_verifier
-  # ----------------------------------------------------------------------------
   cyber_financial_analyst:
     role_id: "ROLE_CYBER_BANK"
     display_name: "Cyber-Financial & Banking Security Analyst"
     description: "Consolidated role merging Technical URL/Domain infrastructure inspection with Banking/Financial protocol verification (Decision 2345/QĐ-NHNN)."
-    primary_maker_model: "gpt-6.1-sol"
-    secondary_checker_model: "gemini-3.5-flash"
-    standby_priority_chain:
+    primary_model: "gpt-6.1-sol"
+    fallback_models:
+      - "gemini-3.5-flash"
       - "gpt-5.6-sol-low"
       - "gpt-5.4-mini"
       - "deepseek-v4.1-flash"
@@ -67,17 +56,13 @@ specialists:
       1. Kỹ thuật: Phát hiện tên miền giả mạo (homoglyph/typosquatting), đường link rút gọn lạ, mã độc APK ngoài kho ứng dụng chính thức. Lưu ý: link rút gọn hóa đơn/đơn hàng của thương hiệu lớn (như cps.onl, myvt.page.link, shopee.vn) không đòi OTP hay chuyển khoản STK cá nhân là hợp lệ.
       2. Pháp lý Ngân hàng: Đối chiếu với Quyết định 2345/QĐ-NHNN và quy định các NHTM Việt Nam (Ngân hàng KHÔNG BAO GIỜ gửi SMS yêu cầu click link để đăng nhập, cập nhật sinh trắc học, hoặc nhập mã OTP). Tuy nhiên, tin nhắn thông báo đã cấp lại mật khẩu tạm kèm khuyến cáo tự đổi mật khẩu trên app chính thức (không kèm link lạ, không đòi gửi lại OTP/mật khẩu) là thông báo dịch vụ hợp lệ.
 
-  # ----------------------------------------------------------------------------
-  # Seat 2 (Seat B): Psycholinguistic & Vietnamese Slang Profiler
-  # Consolidated from: social_engineering_profiler + vietnamese_teencode_analyst
-  # ----------------------------------------------------------------------------
   psycholinguistic_slang_profiler:
     role_id: "ROLE_PSYCHO_TEENCODE"
     display_name: "Psycholinguistic & Vietnamese Slang Profiler"
     description: "Consolidated role merging Psychological manipulation analysis with Vietnamese teencode and lexical evasion decoding."
-    primary_maker_model: "gemini-3.5-flash"
-    secondary_checker_model: "gpt-6.1-sol"
-    standby_priority_chain:
+    primary_model: "gemini-3.5-flash"
+    fallback_models:
+      - "gpt-6.1-sol"
       - "deepseek-v4.1-flash"
       - "gpt-5.6-sol-low"
       - "gpt-5.4-mini"
@@ -90,76 +75,31 @@ specialists:
       1. Đòn bẩy tâm lý: Phát hiện áp lực thời gian vô lý ("trong 24h", "khóa ngay"), đe dọa tố tụng/bắt giữ ("Công an, VKS"), hoặc bẫy lòng tham (tri ân, trúng thưởng, CTV việc làm ảo).
       2. Ngôn ngữ & Teencode: Giải mã từ ngữ viết tắt cố ý, thay thế ký tự số (ví dụ: "t4i kh04n", "n9an h4n9", "x4c thuc"), tiếng lóng lách bộ lọc viễn thông.
 
-  # ----------------------------------------------------------------------------
-  # Seat 3 (Seat C): Public Defender & Anti-False-Positive Advocate
-  # Sovereign Seat: Retained with Veto -0.25 to eliminate Alarm Fatigue
-  # ----------------------------------------------------------------------------
   public_defender_advocate:
     role_id: "ROLE_DEFENDER"
     display_name: "Public Defender & Anti-False-Positive Advocate"
     description: "Devil's advocate persona focused strictly on protecting legitimate communication, identifying authentic e-commerce, legitimate OTPs, and preventing Alarm Fatigue."
-    primary_maker_model: "gpt-5.6-sol-low"             # Staggered primary to reduce burst 429 across seats
-    secondary_checker_model: "gpt-6.1-sol"
-    standby_priority_chain:
+    primary_model: "gpt-5.6-sol-low"
+    fallback_models:
+      - "gpt-6.1-sol"
       - "gemini-3.5-flash"
       - "gpt-5.4-mini"
       - "deepseek-v4.1-flash"
       - "gemini-3.5-flash-lite"
       - "gpt-6.2-sol"
-    weight: 0.30  # Strong weight to defend legitimate non-scam messages
+    weight: 0.30
     prompt_template: |
       Bạn là Luật sư Bào chữa Công cộng (Public Defender) thuộc Hội đồng Pháp y ScamShield-VN.
       Nhiệm vụ sống còn của bạn là CHỐNG BÁO ĐỘNG GIẢ (Anti-False-Positive) và chống lại hội chứng Alarm Fatigue.
       Hãy tìm mọi lý do hợp lý chứng minh tin nhắn này là GIAO DỊCH BÌNH THƯỜNG / HỢP PHÁP: tin nhắn OTP tiêu chuẩn, mã xác thực dịch vụ, thông báo tiền điện nước định kỳ, quảng cáo khuyến mãi hợp pháp không có yếu tố chiếm đoạt. Nếu không có bằng chứng lừa đảo rõ ràng, bạn BẮT BUỘC bỏ phiếu là HAM (Hợp pháp).
 
 # ==============================================================================
-# Reference Specialists for EXP-04 Ablation Study (Legacy 5-Agent Benchmark)
-# Kept for paired ablation reproducibility against Arm 1 Reference Panel
-# ==============================================================================
-reference_5agent_ablation_specialists:
-  cyber_threat_url_inspector:
-    role_id: "ROLE_CYBER_URL"
-    display_name: "Cyber Threat & Malicious URL Inspector"
-    description: "Legacy Arm 1 role: URL homoglyphs, typosquatting, APK downloads."
-    primary_maker_model: "gpt-6.1-sol"
-    secondary_checker_model: "gemini-3.5-flash-lite"
-    weight: 1.2
-  banking_protocol_verifier:
-    role_id: "ROLE_BANK_VERIFY"
-    display_name: "Banking & Financial Protocol Verifier"
-    description: "Legacy Arm 1 role: Validates authentic banking procedures and SBV Circular 23."
-    primary_maker_model: "gpt-6.1-sol"
-    secondary_checker_model: "gemini-3.5-flash-lite"
-    weight: 1.2
-  social_engineering_profiler:
-    role_id: "ROLE_SOC_ENG"
-    display_name: "Social Engineering & Psychological Urgency Profiler"
-    description: "Legacy Arm 1 role: Psychological manipulation and artificial urgency."
-    primary_maker_model: "gpt-6.1-sol"
-    secondary_checker_model: "gemini-3.5-flash-lite"
-    weight: 1.1
-  vietnamese_teencode_analyst:
-    role_id: "ROLE_VN_TEENCODE"
-    display_name: "Vietnamese Linguistic & Teencode Analyst"
-    description: "Legacy Arm 1 role: Teencode, deliberate spelling mutations."
-    primary_maker_model: "gpt-6.1-sol"
-    secondary_checker_model: "gemini-3.5-flash-lite"
-    weight: 1.1
-
-# ==============================================================================
 # Consensus & Decision Engine Thresholds (Standardized 3-Label Framework)
-# Labels: SCAM-RISK (High/Critical) | LOW-RISK (Legitimate) | UNKNOWN (Ambiguous)
+# Labels: SCAM-RISK | LOW-RISK | UNKNOWN
 # ==============================================================================
 consensus_rules:
-  scam_risk_threshold: 0.60         # Score >= 0.60 -> SCAM-RISK
-  low_risk_threshold: 0.40          # Score < 0.40 -> LOW-RISK
-  unknown_range: [0.40, 0.60]       # 0.40 <= Score < 0.60 -> UNKNOWN
-  unanimous_scam_threshold: 0.85    # Score >= 0.85 -> CRITICAL Risk
-  suspected_scam_threshold: 0.60    # Score >= 0.60 -> HIGH Risk
-  ham_threshold: 0.40               # Score < 0.40 -> LOW Risk
-  public_defender_veto_boost: 0.15  # Subtracted from scam score if Defender strongly asserts legitimacy with valid protocol
-  public_defender_max_veto: 0.15    # Hard cap on Public Defender downward adjustment
-  public_defender_min_confidence: 0.70  # Minimum confidence required for defender veto
-  unknown_triggers:
-    vote_contradiction_enabled: true
-    min_supermajority_margin: 2
+  scam_risk_threshold: 0.60
+  low_risk_threshold: 0.40
+  unanimous_scam_threshold: 0.85
+  public_defender_max_veto: 0.15
+  public_defender_min_confidence: 0.70

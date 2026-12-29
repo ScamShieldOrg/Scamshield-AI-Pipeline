@@ -1,6 +1,8 @@
+import asyncio
 from unittest.mock import Mock
 
 import pytest
+from fastapi import BackgroundTasks
 import api.app as api
 from api.schemas import ScanRequest
 from pipeline.verdict_contract import normalize_verdict
@@ -25,7 +27,9 @@ def test_public_verdict_and_persistence_agree(monkeypatch, label, expected):
     monkeypatch.setattr(api, "router_instance", router)
     saved = Mock()
     monkeypatch.setattr(api, "save_scan", saved)
-    response = api.scan_message(ScanRequest(content="Bạn xem giúp thông báo này nhé", check_type="SMS"))
+    response = asyncio.run(
+        api.scan_message(ScanRequest(content="Bạn xem giúp thông báo này nhé", check_type="SMS"), BackgroundTasks())
+    )
     assert normalize_verdict(label) == expected
     assert response.data.verdict.risk_level == expected
     assert response.data.verdict.summary.strip()
@@ -39,4 +43,7 @@ def test_blank_explanation_gets_a_reason(monkeypatch):
     router = Mock()
     router.classify.return_value = {"final_label": "REVIEW", "explanation": ""}
     monkeypatch.setattr(api, "router_instance", router)
-    assert api.scan_message(ScanRequest(content="Thông báo", check_type="SMS")).data.verdict.summary.strip()
+    response = asyncio.run(
+        api.scan_message(ScanRequest(content="Thông báo", check_type="SMS"), BackgroundTasks())
+    )
+    assert response.data.verdict.summary.strip()

@@ -9,6 +9,8 @@ Provides decoupled RESTful AI inference endpoints for:
 ==============================================================================
 """
 
+import asyncio
+import inspect
 import os
 import sys
 import time
@@ -20,7 +22,7 @@ import re
 from datetime import datetime, timezone
 from typing import Dict, Any, List
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
@@ -37,9 +39,10 @@ from pipeline.two_tier_router import TwoTierRouter
 from pipeline.deterministic_features import extract_deterministic_features
 from pipeline.verdict_contract import normalize_verdict
 from pipeline.tier2_cache import Tier2CacheManager
+from pipeline.db_pool import close_all_pools
 from api.visobert_app import router as visobert_router
 from pipeline.persistence import check_database, ensure_core_schema, save_scan
-from pipeline.rag import BgeM3Embedder, RagRetriever, RemoteBgeM3Embedder, apply_rag_migration
+from pipeline.rag import BgeM3Embedder, OnnxBgeM3Embedder, RagRetriever, RemoteBgeM3Embedder, apply_rag_migration
 from pipeline.rag_ingestion import RagIngestor
 from scripts.update_phishtank import feed_path, main as download_phishtank_feed
 from api.schemas import (
@@ -169,12 +172,18 @@ def _ensure_rag_components():
             apply_rag_migration()
             if app.state.rag_embedder is None:
                 remote_embedder_url = os.getenv("RAG_EMBEDDER_URL", "").strip()
+                onnx_embedder_dir = os.getenv("RAG_ONNX_MODEL_DIR", "").strip()
                 if remote_embedder_url:
                     app.state.rag_embedder = RemoteBgeM3Embedder(
                         endpoint_url=remote_embedder_url,
                         token=os.getenv("RAG_EMBEDDER_TOKEN", ""),
+                        timeout=float(os.getenv("RAG_EMBEDDER_TIMEOUT_SECONDS", "3.0")),
+                        ingestion_timeout=float(os.getenv("RAG_INGEST_EMBEDDER_TIMEOUT_SECONDS", "20.0")),
                     )
                     logger.info("RAG configured with RemoteBgeM3Embedder: %s", remote_embedder_url)
+                elif onnx_embedder_dir:
+                    app.state.rag_embedder = OnnxBgeM3Embedder(onnx_embedder_dir)
+                    logger.info("RAG configured with OnnxBgeM3Embedder: %s", onnx_embedder_dir)
                 else:
                     app.state.rag_embedder = BgeM3Embedder()
             rag_retriever = RagRetriever(app.state.rag_embedder)
@@ -216,11 +225,12 @@ def startup_event():
         rag_retriever, _ = _ensure_rag_components()
         router_instance = TwoTierRouter(
             confidence_threshold=float(os.getenv("TIER1_CONFIDENCE_THRESHOLD", "0.90")),
-            api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+            api_key=os.getenv("GEMINI_API_KEY"),
             config_path=os.path.join(ROOT_DIR, "config", "gemini_models.yaml"),
             council_config_path=os.path.join(ROOT_DIR, "config", "council_registry.yaml"),
             use_council=os.getenv("USE_COUNCIL", "true").lower() == "true",
             rag_retriever=rag_retriever,
+            cache_manager=cache_manager,
         )
         if router_instance.council is not None and os.getenv("DISABLE_PROVIDER_HEALTH_PROBE", "false").lower() != "true":
             router_instance.council.start_background_probe()
@@ -242,6 +252,21 @@ def startup_event():
         logger.info("ScamShield TwoTierRouter successfully initialized and ready for requests.")
     except Exception as e:
         logger.error(f"Failed to initialize TwoTierRouter: {e}", exc_info=True)
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    global router_instance
+    if router_instance is not None:
+        council = getattr(router_instance, "council", None)
+        if council is not None and hasattr(council, "stop_background_probe"):
+            council.stop_background_probe()
+        if inspect.iscoroutinefunction(getattr(router_instance, "aclose", None)):
+            await router_instance.aclose()
+    embedder = getattr(app.state, "rag_embedder", None)
+    if embedder is not None and hasattr(embedder, "close"):
+        embedder.close()
+    close_all_pools()
 
 
 @app.get("/health", response_model=HealthResponse)
@@ -359,14 +384,14 @@ def _build_recommendations(content_or_is_scam=None, is_scam=False, risk_level="L
 
 @app.post("/api/v1/scan", response_model=StandardScanResponse,
           responses={500: {"model": StandardScanResponse, "description": "Model inference failed"}})
-def scan_message(req: ScanRequest):
+async def scan_message(req: ScanRequest, background_tasks: BackgroundTasks):
     """
     Main Scan Endpoint conforming to ScamShield Contract (docs/04_API_CONTRACTS_AND_SCHEMAS.md).
     SMS uses ViSoBERT plus URL signals; standalone URL uses URL signals only.
     """
     global router_instance
     if not router_instance:
-        startup_event()
+        await asyncio.to_thread(startup_event)
     if not router_instance:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -374,88 +399,31 @@ def scan_message(req: ScanRequest):
         )
 
     content_to_scan = req.content
-    cache_input_type = "URL" if req.check_type == "URL" else "MESSAGE"
     scan_id = f"SC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
-    # GĐ5: Kiểm tra Cache Tier-2 + Single-flight lock trước khi gọi Cloud tốn kém
-    cached_hit = None
-    if not req.force_tier2:
-        try:
-            cached_hit = cache_manager.lookup(
-                input_type=cache_input_type,
-                content=content_to_scan,
+    try:
+        if inspect.iscoroutinefunction(getattr(router_instance, "classify_async", None)):
+            raw_res = await router_instance.classify_async(
+                content_to_scan,
+                force_tier2=req.force_tier2,
+                check_type=req.check_type,
+                use_cache=True,
+                scan_id=scan_id,
+                background_tasks=background_tasks,
             )
-        except Exception as e:
-            logger.warning(f"Cache lookup failed: {e}")
-
-    if cached_hit:
-        raw_res = cached_hit
-    else:
-        inflight_key = None
-        is_leader = False
-        if not req.force_tier2:
-            inflight_key, is_leader, inflight_event = cache_manager.acquire_inflight(
-                input_type=cache_input_type,
-                content=content_to_scan,
-            )
-            if not is_leader:
-                logger.info("Tier-2 Single-Flight: waiting for in-flight analysis to finish...")
-                inflight_event.wait(timeout=45.0)
-                try:
-                    cached_hit = cache_manager.lookup(
-                        input_type=cache_input_type,
-                        content=content_to_scan,
-                    )
-                except Exception as e:
-                    logger.warning(f"Cache lookup after single-flight wait failed: {e}")
-
-        if cached_hit:
-            raw_res = cached_hit
         else:
-            try:
-                if is_leader:
-                    try:
-                        cached_hit = cache_manager.lookup(
-                            input_type=cache_input_type,
-                            content=content_to_scan,
-                        )
-                    except Exception as e:
-                        logger.warning(f"Cache re-check failed: {e}")
-
-                if cached_hit:
-                    raw_res = cached_hit
-                else:
-                    try:
-                        raw_res = router_instance.classify(
-                            content_to_scan,
-                            force_tier2=req.force_tier2,
-                            check_type=req.check_type,
-                        )
-                    except Exception as e:
-                        logger.error(f"Inference error during scan: {e}", exc_info=True)
-                        return JSONResponse(
-                            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                            content={"status": "error", "data": None, "error": f"Model inference failed: {str(e)}"},
-                        )
-
-                    # GĐ5: Lưu kết quả Tier 2 thành công vào Cache (chỉ lưu kết quả xác định, không lưu UNKNOWN hoặc DEGRADED_FALLBACK)
-                    is_degraded = bool((raw_res.get("tier2_telemetry") or {}).get("degraded_fallback"))
-                    if (
-                        raw_res.get("routing_path") in ("TIER_2_FORENSIC_COUNCIL", "TIER_2_CLOUD_FALLBACK")
-                        and raw_res.get("final_label") != "UNKNOWN"
-                        and not is_degraded
-                    ):
-                        try:
-                            cache_manager.store(
-                                input_type=cache_input_type,
-                                content=content_to_scan,
-                                raw_result={**raw_res, "scan_id": scan_id},
-                            )
-                        except Exception as e:
-                            logger.warning(f"Failed to store Tier-2 analysis in cache: {e}")
-            finally:
-                if is_leader and inflight_key is not None:
-                    cache_manager.release_inflight(inflight_key)
+            raw_res = await asyncio.to_thread(
+                router_instance.classify,
+                content_to_scan,
+                force_tier2=req.force_tier2,
+                check_type=req.check_type,
+            )
+    except Exception as e:
+        logger.error(f"Inference error during scan: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"status": "error", "data": None, "error": f"Model inference failed: {str(e)}"},
+        )
 
     is_scam = raw_res.get("is_scam", False)
     confidence = float(raw_res.get("final_confidence", 0.0))
@@ -625,7 +593,8 @@ def scan_message(req: ScanRequest):
 
     try:
         verdict_str = risk_level
-        save_scan(
+        await asyncio.to_thread(
+            save_scan,
             content=req.content,
             input_type=req.check_type,
             core_check_id=req.core_check_id,
@@ -650,11 +619,23 @@ def scan_message(req: ScanRequest):
 
 
 @app.post("/api/v1/scan/raw")
-def scan_message_raw(req: ScanRequest):
+async def scan_message_raw(req: ScanRequest):
     """Debug endpoint returning exact internal router output dictionary."""
     if not router_instance:
         raise HTTPException(status_code=503, detail="AI Engine not initialized")
-    return router_instance.classify(req.content, force_tier2=req.force_tier2, check_type=req.check_type)
+    if inspect.iscoroutinefunction(getattr(router_instance, "classify_async", None)):
+        return await router_instance.classify_async(
+            req.content,
+            force_tier2=req.force_tier2,
+            check_type=req.check_type,
+            use_cache=False,
+        )
+    return await asyncio.to_thread(
+        router_instance.classify,
+        req.content,
+        force_tier2=req.force_tier2,
+        check_type=req.check_type,
+    )
 
 
 @app.post("/api/v1/rag/refresh")

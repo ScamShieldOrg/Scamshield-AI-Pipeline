@@ -9,10 +9,12 @@ from typing import Any, Dict, Optional
 
 import psycopg
 from psycopg.types.json import Json
+from .db_pool import get_connection
 from .pii_sanitizer import MessagePIISanitizer
 from .url_signals import council_evidence
 
 _SANITIZER = MessagePIISanitizer()
+_HAS_RETRIEVED_CHUNKS_TABLE: Optional[bool] = None
 
 
 def _now() -> datetime:
@@ -34,16 +36,12 @@ def _result(label: Optional[str]) -> str:
 
 
 def check_database() -> bool:
-    """Return whether PostgreSQL accepts a short-lived connection."""
-    database_url = os.getenv(
-        "DATABASE_URL",
-        "postgresql://scamshield:scamshield@localhost:5432/scamshield_ai",
-    )
+    """Return whether PostgreSQL accepts a short-lived pooled connection."""
     try:
-        with psycopg.connect(database_url, connect_timeout=2) as connection:
+        with get_connection(connect_timeout=2.0) as connection:
             connection.execute("SELECT 1")
         return True
-    except psycopg.Error:
+    except Exception:
         return False
 
 
@@ -172,11 +170,7 @@ CREATE INDEX IF NOT EXISTS ai_analysis_cache_fuzzy_idx
 
 def ensure_core_schema() -> bool:
     """Idempotently create core persistence and Tier-2 cache tables if missing."""
-    database_url = os.getenv(
-        "DATABASE_URL",
-        "postgresql://scamshield:scamshield@localhost:5432/scamshield_ai",
-    )
-    with psycopg.connect(database_url, connect_timeout=5) as connection:
+    with get_connection(connect_timeout=5.0) as connection:
         connection.execute(CORE_SCHEMA_SQL)
         connection.commit()
     return True
@@ -240,7 +234,8 @@ def save_scan(
     )
     stage_version = str(tier1.get("model_version", "1"))
 
-    with psycopg.connect(database_url, connect_timeout=5) as connection:
+    global _HAS_RETRIEVED_CHUNKS_TABLE
+    with get_connection(database_url, connect_timeout=5.0) as connection:
         with connection.cursor() as cursor:
             job_values = (
                 str(uuid.uuid4()), core_check_id, input_type,
@@ -265,8 +260,10 @@ def save_scan(
                 job_values,
             )
             job_id = cursor.fetchone()[0]
-            cursor.execute("SELECT to_regclass('public.inference_retrieved_chunks')")
-            if cursor.fetchone()[0] is not None:
+            if _HAS_RETRIEVED_CHUNKS_TABLE is not True:
+                cursor.execute("SELECT to_regclass('public.inference_retrieved_chunks')")
+                _HAS_RETRIEVED_CHUNKS_TABLE = cursor.fetchone()[0] is not None
+            if _HAS_RETRIEVED_CHUNKS_TABLE:
                 cursor.execute("""DELETE FROM inference_retrieved_chunks
                                   WHERE inference_id IN (SELECT id FROM ai_inferences WHERE ai_job_id = %s)""", (job_id,))
             cursor.execute("DELETE FROM ai_inferences WHERE ai_job_id = %s", (job_id,))
@@ -346,13 +343,14 @@ def save_scan(
                 inference_id = cursor.fetchone()[0]
                 rag = tier2.get("rag") or {}
                 if rag.get("status") == "USED":
+                    retrieval_method = str(rag.get("retrieval_method") or "BGE_M3_DENSE_COSINE")[:30]
                     for rank, source in enumerate(rag.get("sources", []), start=1):
                         cursor.execute(
                             """INSERT INTO inference_retrieved_chunks
                                (inference_id, chunk_id, retrieval_rank, similarity_score,
                                 retrieval_method, used_in_prompt, retrieved_at)
-                               VALUES (%s,%s,%s,%s,'BGE_M3_DENSE_COSINE',true,%s)""",
-                            (inference_id, source["chunk_id"], rank, source["similarity"], now),
+                               VALUES (%s,%s,%s,%s,%s,true,%s)""",
+                            (inference_id, source["chunk_id"], rank, source["similarity"], retrieval_method, now),
                         )
 
 
