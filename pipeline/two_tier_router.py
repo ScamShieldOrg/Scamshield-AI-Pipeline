@@ -28,7 +28,10 @@ from .rag_grounding import (
 )
 from .sensitive_highlights import extract_verified_sensitive_highlights
 from .url_signals import UrlSignals, council_evidence, extract_urls
-from .deterministic_features import should_escalate_tier1_guardrail
+from .deterministic_features import (
+    should_escalate_tier1_guardrail,
+    should_escalate_tier1_ham_url_guardrail,
+)
 from .rag import RagRetriever, normalize_tier2_input, format_rag_evidence, MODEL_NAME, MODEL_REVISION
 from .tier2_cache import Tier2CacheManager
 from .prompt_logging import log_tier2_prompt
@@ -82,8 +85,8 @@ class TwoTierRouter:
         api_key: Optional[str] = None,
         config_path: Optional[str] = None,
         council_config_path: Optional[str] = None,
-        tier1_temperature: float = 1.30,
-        tier1_cost_alpha: float = 5.0,
+        tier1_temperature: Optional[float] = None,
+        tier1_cost_alpha: float = 1.0,
         use_council: bool = True,
         rag_retriever: Optional[RagRetriever] = None,
         cache_manager: Optional[Tier2CacheManager] = None,
@@ -221,40 +224,63 @@ class TwoTierRouter:
         tier2_url_evidence = council_evidence(url_evidence)
 
         t1_result = self.tier1_classifier.predict(message)
-        t1_confidence = t1_result["confidence"]
-        t1_is_sure = (t1_confidence >= self.tau)
+        t1_confidence = float(t1_result["confidence"])
+        t1_scam_prob = float(t1_result["calibrated_scam_prob"])
+        raw_tau_low = t1_result.get("tau_low", getattr(self.tier1_classifier, "tau_low", None))
+        raw_tau_high = t1_result.get("tau_high", getattr(self.tier1_classifier, "tau_high", None))
+        has_asymmetric_bounds = (
+            isinstance(raw_tau_low, (int, float))
+            and isinstance(raw_tau_high, (int, float))
+            and 0.0 < float(raw_tau_low) < float(raw_tau_high) < 1.0
+        )
+        if has_asymmetric_bounds:
+            tau_low = float(raw_tau_low)
+            tau_high = float(raw_tau_high)
+            t1_is_sure = (
+                t1_result["label"] != "REVIEW"
+                and ((t1_scam_prob < tau_low) or (t1_scam_prob >= tau_high))
+            )
+            t1_is_scam_fastpath = t1_scam_prob >= tau_high
+        else:
+            tau_low = round(1.0 - self.tau, 4)
+            tau_high = float(self.tau)
+            t1_is_sure = t1_result["label"] != "REVIEW" and (t1_confidence >= self.tau)
+            t1_is_scam_fastpath = t1_result["label"] in ["SCAM", "SCAM-RISK"]
 
         tier1_summary = {
             "label": t1_result["label"],
             "class_id": t1_result["class_id"],
             "confidence": t1_confidence,
-            "scam_prob": t1_result["calibrated_scam_prob"],
-            "ham_prob": round(1.0 - t1_result["calibrated_scam_prob"], 4),
+            "scam_prob": t1_scam_prob,
+            "ham_prob": round(1.0 - t1_scam_prob, 4),
+            "tau_low": tau_low,
+            "tau_high": tau_high,
             "latency_ms": t1_result["latency_ms"],
             "cost_usd": 0.0,
             "is_sure": t1_is_sure,
             "status": "CONFIDENT" if t1_is_sure else "UNSURE",
             "matched_cues": t1_result.get("matched_cues", []),
             "reason": (
-                f"Độ tin cậy Tầng 1 ({t1_confidence*100:.1f}%) >= Ngưỡng an toàn ({self.tau*100:.0f}%) -> Rất tự tin."
+                f"Xác suất lừa đảo Tầng 1 ({t1_scam_prob*100:.1f}%) ngoài vùng phân vân [{tau_low*100:.0f}%, {tau_high*100:.0f}%) -> Đủ tự tin."
                 if t1_is_sure
-                else f"Độ tin cậy Tầng 1 ({t1_confidence*100:.1f}%) < Ngưỡng an toàn ({self.tau*100:.0f}%) -> Vùng phân vân / không chắc chắn."
+                else f"Xác suất lừa đảo Tầng 1 ({t1_scam_prob*100:.1f}%) nằm trong vùng phân vân [{tau_low*100:.0f}%, {tau_high*100:.0f}%) -> Cần Tầng 2 thẩm định."
             ),
         }
 
         url_conflict = url_threat_match and t1_result["label"] == "HAM"
-        guardrail_reason = (
-            should_escalate_tier1_guardrail(message, url_threat_match=url_threat_match)
-            if t1_is_sure and t1_result["label"] in ["SCAM", "SCAM-RISK"]
-            else None
-        )
+        if t1_is_sure and t1_is_scam_fastpath:
+            guardrail_reason = should_escalate_tier1_guardrail(message, url_threat_match=url_threat_match)
+        elif t1_is_sure and not t1_is_scam_fastpath:
+            guardrail_reason = should_escalate_tier1_ham_url_guardrail(message)
+        else:
+            guardrail_reason = None
         if t1_is_sure and not force_tier2 and not url_conflict and not guardrail_reason:
             total_elapsed_ms = (time.perf_counter() - start_overall) * 1000
             routing_reason = (
-                f"Độ tin cậy Tầng 1 đạt {t1_confidence*100:.1f}% >= {self.tau*100:.0f}% (Ngưỡng an toàn). "
+                f"Xác suất Tầng 1 đạt {t1_scam_prob*100:.1f}% ngoài ngưỡng phân vân [{tau_low*100:.0f}%, {tau_high*100:.0f}%]. "
                 f"Phản hồi trực tiếp tại thiết bị, KHÔNG cần gọi Cloud LLM (Tiết kiệm 100% chi phí và tối ưu độ trễ)."
             )
-            standardized_t1_label = "SCAM-RISK" if t1_result["label"] in ["SCAM", "SCAM-RISK"] else "LOW-RISK"
+            standardized_t1_label = "SCAM-RISK" if t1_is_scam_fastpath else "LOW-RISK"
             return ({
                 "message": message,
                 "final_label": standardized_t1_label,
@@ -277,11 +303,11 @@ class TwoTierRouter:
                     else "Thông báo dịch vụ & Xác minh an toàn"
                 ),
                 "risk_level": "HIGH" if standardized_t1_label == "SCAM-RISK" else "LOW",
-                "explanation": f"Xử lý trực tiếp tại thiết bị với độ tự tin {t1_confidence*100:.1f}% >= {self.tau*100:.0f}%.",
+                "explanation": f"Xử lý trực tiếp tại thiết bị với độ tự tin {t1_confidence*100:.1f}%.",
                 "routing_path": "TIER_1_DIRECT_FASTPATH",
                 "routing_reason": routing_reason,
                 "tier_used": "Tier 1 (Local CPU ViSoBERT)",
-                "model_name": "ViSoBERT-5runs-release",
+                "model_name": t1_result.get("model_version", "ViSoBERT-tier1-v4-arm1-seed42"),
                 "tier1_telemetry": tier1_summary,
                 "tier2_telemetry": {
                     "status": "SKIPPED",
@@ -292,9 +318,19 @@ class TwoTierRouter:
                 "escalated": False,
             }, None)
 
-        fallback_trigger = ("FORCED_AUDIT" if force_tier2 else "URL_THREAT_CONFLICT" if url_conflict
-                            else guardrail_reason if guardrail_reason
-                            else f"LOW_CONFIDENCE ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%)")
+        fallback_trigger = (
+            "FORCED_AUDIT"
+            if force_tier2
+            else "URL_THREAT_CONFLICT"
+            if url_conflict
+            else guardrail_reason
+            if guardrail_reason
+            else (
+                f"UNCERTAIN_BAND ({t1_scam_prob*100:.1f}% in [{tau_low*100:.0f}%, {tau_high*100:.0f}%))"
+                if has_asymmetric_bounds
+                else f"LOW_CONFIDENCE ({t1_confidence*100:.1f}% < {self.tau*100:.0f}%)"
+            )
+        )
         return (None, {
             "tier1_summary": tier1_summary,
             "t1_confidence": t1_confidence,
