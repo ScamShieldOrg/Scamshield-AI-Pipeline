@@ -1,0 +1,18 @@
+{
+  "arm_prefix": "arm1",
+  "pos_weight": 1.0,
+  "seed": 42,
+  "model_name": "uitnlp/visobert",
+  "num_labels": 2,
+  "max_length": 256,
+  "loss": "CrossEntropyLoss(weight=[1.0, 1.0], label_smoothing=0.05)",
+  "temperature": 0.7944,
+  "tau_low": 0.06,
+  "tau_high": 0.7,
+  "best_val_loss": 0.1507,
+  "val_metrics": {
+    "val_scam_retention_recall": 0.9586,
+    "val_ood_ham_tier1_fpr": 0.0,
+    "val_escalation_rate": 0.0033
+  }
+}

@@ -48,8 +48,8 @@ class LocalViSoBERTClassifier:
         self,
         model_path: Optional[str] = None,
         config_path: Optional[str] = None,
-        temperature: float = 1.0,
-        cost_alpha: float = 5.0,
+        temperature: Optional[float] = None,
+        cost_alpha: float = 1.0,
         enable_regex_heuristics: bool = True,
     ):
         """
@@ -57,22 +57,26 @@ class LocalViSoBERTClassifier:
 
         Args:
             model_path: Path to serialized ONNX or PyTorch weights.
-            config_path: Path to scamshield_config.json.
-            temperature: Post-hoc Temperature Scaling parameter (T*).
-            cost_alpha: Weighted BCE penalty ratio for False Negatives (alpha=5.0).
+            config_path: Path to tier1_config.json or scamshield_config.json.
+            temperature: Optional override for post-hoc Temperature Scaling (T*).
+            cost_alpha: Positive class weight (1.0 for v4 arm1).
             enable_regex_heuristics: Whether to run instant pre-regex pattern matching.
         """
         base_dir = os.path.dirname(os.path.dirname(__file__))
+        self.v4_dir = os.path.join(base_dir, "models", "tier1_v4")
         self.release_dir = os.path.join(base_dir, "visobert_5runs_release")
-        
-        # Priority: Quantized INT8 ONNX > Full ONNX > release folder
+
+        # Priority: v4 audited INT8 ONNX > legacy release INT8 ONNX > fallback paths
+        v4_int8 = os.path.join(self.v4_dir, "visobert_tier1_int8.onnx")
         int8_onnx = os.path.join(self.release_dir, "visobert_tier1_int8.onnx")
         full_onnx = os.path.join(self.release_dir, "visobert_tier1.onnx")
         models_int8 = os.path.join(base_dir, "models", "visobert_tier1_int8.onnx")
         models_full = os.path.join(base_dir, "models", "visobert_tier1.onnx")
-        
+
         if model_path:
             self.model_path = model_path
+        elif os.path.exists(v4_int8):
+            self.model_path = v4_int8
         elif os.path.exists(int8_onnx):
             self.model_path = int8_onnx
         elif os.path.exists(models_int8):
@@ -84,24 +88,59 @@ class LocalViSoBERTClassifier:
         else:
             self.model_path = self.release_dir
 
-        self.config_path = config_path or os.path.join(base_dir, "models", "scamshield_config.json")
+        model_dir = os.path.dirname(self.model_path) if self.model_path.endswith(".onnx") else self.model_path
+        v4_cfg = os.path.join(model_dir, "tier1_config.json")
+        if config_path:
+            self.config_path = config_path
+        elif os.path.exists(v4_cfg):
+            self.config_path = v4_cfg
+        else:
+            self.config_path = os.path.join(base_dir, "models", "scamshield_config.json")
         self.enable_regex_heuristics = enable_regex_heuristics
 
-        # Load config if available
-        self.temperature = temperature
+        # Defaults (overridden by tier1_config.json when present)
+        self.temperature = 1.0 if temperature is None else float(temperature)
         self.cost_alpha = cost_alpha
+        self.tau_low = 0.06
+        self.tau_high = 0.70
+        self.max_length = 256 if os.path.exists(v4_cfg) else 128
+        self.num_labels = 2 if os.path.exists(v4_cfg) else 1
+        self.model_version = "ViSoBERT-tier1-v4-arm1-seed42" if os.path.exists(v4_cfg) else "ViSoBERT-5runs-release"
         self.tokenizer = None
         self.onnx_session = None
         self.pytorch_model = None
 
-        # 1. Initialize Tokenizer
-        tok_json_path = os.path.join(self.release_dir, "tokenizer.json")
-        if os.path.exists(tok_json_path) and Tokenizer is not None:
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                    if temperature is None:
+                        self.temperature = float(cfg.get("temperature", cfg.get("optimal_temperature_T", self.temperature)))
+                    self.cost_alpha = float(cfg.get("pos_weight", cfg.get("pos_weight_alpha", self.cost_alpha)))
+                    self.tau_low = float(cfg.get("tau_low", self.tau_low))
+                    self.tau_high = float(cfg.get("tau_high", self.tau_high))
+                    self.max_length = int(cfg.get("max_length", self.max_length))
+                    self.num_labels = int(cfg.get("num_labels", self.num_labels))
+                    if "arm_prefix" in cfg and "seed" in cfg:
+                        self.model_version = f"ViSoBERT-tier1-v4-{cfg['arm_prefix']}-seed{cfg['seed']}"
+            except Exception as e:
+                logger.warning(f"Could not load {self.config_path}: {e}")
+
+        # 1. Initialize Tokenizer (dynamic padding for v4 256-token ONNX, fixed 128 for legacy)
+        tok_candidates = [
+            os.path.join(model_dir, "tokenizer.json"),
+            os.path.join(self.release_dir, "tokenizer.json"),
+        ]
+        tok_json_path = next((p for p in tok_candidates if os.path.exists(p)), None)
+        if tok_json_path and Tokenizer is not None:
             try:
                 self.tokenizer = Tokenizer.from_file(tok_json_path)
-                self.tokenizer.enable_padding(length=128, pad_id=1, pad_token='<pad>')
-                self.tokenizer.enable_truncation(max_length=128)
-                logger.info(f"Successfully loaded Tokenizer from {tok_json_path}")
+                if self.num_labels >= 2:
+                    self.tokenizer.no_padding()
+                else:
+                    self.tokenizer.enable_padding(length=self.max_length, pad_id=1, pad_token='<pad>')
+                self.tokenizer.enable_truncation(max_length=self.max_length)
+                logger.info(f"Successfully loaded Tokenizer from {tok_json_path} (max_length={self.max_length}, dynamic_pad={self.num_labels >= 2})")
             except Exception as e:
                 logger.warning(f"Could not load Tokenizer from {tok_json_path}: {e}")
 
@@ -128,15 +167,6 @@ class LocalViSoBERTClassifier:
                 logger.info("Loaded PyTorch ViSoBERT model as fallback")
             except Exception as e:
                 logger.warning(f"Could not load PyTorch ViSoBERT model: {e}")
-
-        if os.path.exists(self.config_path):
-            try:
-                with open(self.config_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                    self.temperature = cfg.get("optimal_temperature_T", self.temperature)
-                    self.cost_alpha = cfg.get("pos_weight_alpha", self.cost_alpha)
-            except Exception as e:
-                logger.warning(f"Could not load {self.config_path}: {e}")
 
         # Common Vietnamese Scam Patterns for Heuristic Fast-Path Boost (Accented & Unaccented)
         self.scam_indicators = [
@@ -254,12 +284,17 @@ class LocalViSoBERTClassifier:
                 input_ids = np.array([enc.ids], dtype=np.int64)
                 attention_mask = np.array([enc.attention_mask], dtype=np.int64)
                 outputs = self.onnx_session.run(None, {"input_ids": input_ids, "attention_mask": attention_mask})
-                raw_scam_logit = float(outputs[0][0][0])
-                raw_ham_logit = -raw_scam_logit
+                logits_vec = outputs[0][0]
+                if len(logits_vec) >= 2:
+                    raw_ham_logit = float(logits_vec[0])
+                    raw_scam_logit = float(logits_vec[1])
+                    _, scam_prob = self._apply_temperature_scaling([raw_ham_logit, raw_scam_logit])
+                else:
+                    raw_scam_logit = float(logits_vec[0])
+                    raw_ham_logit = -raw_scam_logit
+                    calibrated_logit = raw_scam_logit / self.temperature
+                    scam_prob = 1.0 / (1.0 + math.exp(-calibrated_logit))
 
-                # Post-hoc Temperature Scaling calibration (z_cal = z / T*)
-                calibrated_logit = raw_scam_logit / self.temperature
-                scam_prob = 1.0 / (1.0 + math.exp(-calibrated_logit))
                 scam_prob = max(0.0001, min(0.9999, scam_prob))
                 confidence = max(scam_prob, 1.0 - scam_prob)
                 predicted_class = 1 if scam_prob >= 0.5 else 0
@@ -273,11 +308,14 @@ class LocalViSoBERTClassifier:
                     "raw_logits": [round(raw_ham_logit, 4), round(raw_scam_logit, 4)],
                     "calibrated_scam_prob": round(scam_prob, 4),
                     "confidence": round(confidence, 4),
+                    "tau_low": self.tau_low,
+                    "tau_high": self.tau_high,
                     "latency_ms": round(elapsed_ms, 2),
                     "cost_usd": 0.0,
                     "matched_cues": matched_cues,
                     "temperature": self.temperature,
                     "model_path": self.model_path,
+                    "model_version": self.model_version,
                 }
             except Exception as e:
                 logger.warning(f"ONNX inference error: {e}. Falling back to PyTorch/Heuristics.")
