@@ -147,6 +147,10 @@ def _sanitize_error_detail(exc: Exception, max_len: int = 200) -> str:
     return f"{type(exc).__name__}: {raw[:max_len]}"
 
 
+def _db_auto_migrate_enabled() -> bool:
+    return os.getenv("DB_AUTO_MIGRATE", "true").strip().lower() == "true"
+
+
 def _ensure_rag_components():
     """Initialize (or retry initializing) RAG embedder, retriever, and ingestor lazily."""
     with _rag_init_lock:
@@ -165,11 +169,14 @@ def _ensure_rag_components():
             return RagRetriever(app.state.rag_embedder), app.state.rag_ingestor
 
         try:
-            try:
-                ensure_core_schema()
-            except Exception as core_err:
-                logger.debug("Core schema pre-check during RAG init: %s", type(core_err).__name__)
-            apply_rag_migration()
+            if _db_auto_migrate_enabled():
+                try:
+                    ensure_core_schema()
+                except Exception as core_err:
+                    logger.debug("Core schema pre-check during RAG init: %s", type(core_err).__name__)
+                apply_rag_migration()
+            else:
+                logger.info("RAG schema auto-migration skipped (DB_AUTO_MIGRATE=false).")
             if app.state.rag_embedder is None:
                 remote_embedder_url = os.getenv("RAG_EMBEDDER_URL", "").strip()
                 onnx_embedder_dir = os.getenv("RAG_ONNX_MODEL_DIR", "").strip()
@@ -217,11 +224,14 @@ def startup_event():
         return
     logger.info("Initializing ScamShield TwoTierRouter...")
     try:
-        try:
-            ensure_core_schema()
-            logger.info("Core PostgreSQL schema verified/initialized.")
-        except Exception as db_init_error:
-            logger.warning("Core PostgreSQL schema init skipped: %s", type(db_init_error).__name__)
+        if _db_auto_migrate_enabled():
+            try:
+                ensure_core_schema()
+                logger.info("Core PostgreSQL schema verified/initialized.")
+            except Exception as db_init_error:
+                logger.warning("Core PostgreSQL schema init skipped: %s", type(db_init_error).__name__)
+        else:
+            logger.info("Core PostgreSQL schema auto-migration skipped (DB_AUTO_MIGRATE=false).")
         rag_retriever, _ = _ensure_rag_components()
         router_instance = TwoTierRouter(
             confidence_threshold=float(os.getenv("TIER1_CONFIDENCE_THRESHOLD", "0.90")),

@@ -7,17 +7,33 @@ import logging
 import os
 import threading
 from contextlib import contextmanager
-from typing import Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Literal, Optional
 
 import psycopg
 from psycopg_pool import ConnectionPool
 
+from .neon_http import (
+    NeonHttpConnection,
+    close_all_http_clients,
+    parse_neon_http_config,
+)
+
 logger = logging.getLogger("ScamShield.DBPool")
 
+DbTransport = Literal["psycopg", "neon_http"]
 DEFAULT_DATABASE_URL = "postgresql://scamshield:scamshield@localhost:5432/scamshield_ai"
 
 _POOLS_LOCK = threading.Lock()
 _POOLS: Dict[tuple[int, str], ConnectionPool] = {}
+
+
+def resolve_db_transport(transport: Optional[str] = None) -> DbTransport:
+    raw = (transport if transport is not None else os.getenv("DB_TRANSPORT", "psycopg")).strip().lower()
+    if raw in ("", "psycopg"):
+        return "psycopg"
+    if raw == "neon_http":
+        return "neon_http"
+    raise ValueError(f"Unsupported DB_TRANSPORT: {raw!r}. Expected 'psycopg' or 'neon_http'.")
 
 
 def resolve_database_url(database_url: Optional[str] = None) -> str:
@@ -55,15 +71,21 @@ def get_connection(
     database_url: Optional[str] = None,
     *,
     connect_timeout: float = 5.0,
-) -> Iterator[psycopg.Connection]:
-    """Borrow a pooled PostgreSQL connection with a per-call checkout timeout."""
+) -> Iterator[Any]:
+    """Borrow a pooled PostgreSQL connection (or Neon HTTPS transport) with a per-call timeout."""
+    if resolve_db_transport() == "neon_http":
+        config = parse_neon_http_config(resolve_database_url(database_url))
+        with NeonHttpConnection(config, connect_timeout=connect_timeout) as conn:
+            yield conn
+        return
+
     pool = get_pool(database_url)
     with pool.connection(timeout=max(0.5, float(connect_timeout))) as conn:
         yield conn
 
 
 def close_all_pools() -> None:
-    """Close all active connection pools cleanly (called on app shutdown / process exit)."""
+    """Close all active connection pools and Neon HTTP clients cleanly."""
     with _POOLS_LOCK:
         pools = list(_POOLS.values())
         _POOLS.clear()
@@ -72,6 +94,7 @@ def close_all_pools() -> None:
             pool.close()
         except Exception as exc:
             logger.debug("Error closing DB pool: %s", exc)
+    close_all_http_clients()
 
 
 atexit.register(close_all_pools)
