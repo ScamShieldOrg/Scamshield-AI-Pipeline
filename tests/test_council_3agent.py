@@ -646,6 +646,101 @@ def test_early_exit_2_0_investigators_cancels_slow_defender():
     assert res["early_exit_triggered"] is True
     assert res["active_council_size"] == 2
     assert res["final_label"] == "SCAM-RISK"
+    assert res["total_api_calls"] == 3
+
+
+def test_early_exit_2_0_does_not_skew_borderline_borda_or_fire_when_defender_finished():
+    council = ForensicCouncil()
+    council.openrouter_api_key = "or-test-key"
+    council.gemini_api_key = ""
+
+    # 1. Both investigators at 0.76 -> worst-case 3-agent Borda = 0.70*0.76 = 0.532 < 0.60 -> MUST wait for Defender
+    async def borderline_execute(role_key, spec, message, **kwargs):
+        if role_key == "public_defender_advocate":
+            await asyncio.sleep(0.05)
+            return {
+                "role_key": role_key, "role_id": "ROLE_DEFENDER", "display_name": "Defender",
+                "model_used": "gpt-5.6-sol-low", "weight": 0.30, "vote": "LOW-RISK",
+                "scam_prob": 0.10, "confidence": 0.90, "risk_level": "LOW",
+                "key_cues": [], "sensitive_phrases": [], "analysis": "Legit notice",
+                "cited_chunk_ids": [], "latency_ms": 50.0, "api_calls_count": 1, "status": "SUCCESS",
+            }
+        return {
+            "role_key": role_key, "role_id": spec["role_id"], "display_name": spec["display_name"],
+            "model_used": spec["primary_model"], "weight": spec["weight"], "vote": "SCAM-RISK",
+            "scam_prob": 0.76, "confidence": 0.80, "risk_level": "HIGH",
+            "key_cues": [], "sensitive_phrases": [], "analysis": "Borderline scam",
+            "cited_chunk_ids": [], "latency_ms": 10.0, "api_calls_count": 1, "status": "SUCCESS",
+        }
+
+    with patch.object(council, "_execute_agent", side_effect=borderline_execute):
+        res = council.evaluate_sync("Tin nhan 0.76 borderline")
+    assert res["early_exit_triggered"] is False
+    assert res["active_council_size"] == 3
+    assert res["final_label"] == "UNKNOWN"
+
+    # 2. Defender finishes first -> pending_tasks empty when 2nd investigator arrives -> early_exit_triggered must be False
+    async def fast_defender_execute(role_key, spec, message, **kwargs):
+        if role_key != "public_defender_advocate":
+            await asyncio.sleep(0.03)
+        return {
+            "role_key": role_key, "role_id": spec["role_id"], "display_name": spec["display_name"],
+            "model_used": spec["primary_model"], "weight": spec["weight"], "vote": "SCAM-RISK",
+            "scam_prob": 0.92, "confidence": 0.95, "risk_level": "CRITICAL",
+            "key_cues": [], "sensitive_phrases": [], "analysis": "Scam",
+            "cited_chunk_ids": [], "latency_ms": 10.0, "api_calls_count": 1, "status": "SUCCESS",
+        }
+
+    with patch.object(council, "_execute_agent", side_effect=fast_defender_execute):
+        res2 = council.evaluate_sync("Tin nhan defender xong truoc")
+    assert res2["active_council_size"] == 3
+    assert res2["early_exit_triggered"] is False
+
+
+def test_async_clients_isolated_per_event_loop_across_threads():
+    import threading
+
+    council = ForensicCouncil()
+    seen_clients = []
+    barrier = threading.Barrier(2)
+
+    def worker():
+        async def run():
+            c = council._get_async_client()
+            seen_clients.append(c)
+            await asyncio.to_thread(barrier.wait, 2.0)
+            assert not c.is_closed
+            await council.aclose()
+            assert c.is_closed
+
+        asyncio.run(run())
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert len(seen_clients) == 2
+    assert seen_clients[0] is not seen_clients[1]
+
+
+def test_gemini_direct_uses_reasoning_budget_for_non_lite_models():
+    council = ForensicCouncil()
+    council.gemini_api_key = "gem-key"
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": '{"vote": "LOW-RISK", "scam_prob": 0.1, "confidence": 0.9}'}]}}]
+    }
+
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
+        asyncio.run(council._call_gemini_api("gemini-3.5-flash", "msg", "sys"))
+        assert mock_post.call_args.kwargs["json"]["generationConfig"]["maxOutputTokens"] == council.max_tokens_reasoning
+
+        asyncio.run(council._call_gemini_api("gemini-3.5-flash-lite", "msg", "sys"))
+        assert mock_post.call_args.kwargs["json"]["generationConfig"]["maxOutputTokens"] == council.max_tokens_default
 
 
 def test_early_exit_2_0_does_not_skip_defender_on_weak_scam():

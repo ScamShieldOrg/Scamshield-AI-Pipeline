@@ -28,6 +28,7 @@ import logging
 import asyncio
 import re
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any, Tuple, Set
@@ -373,8 +374,8 @@ class ForensicCouncil:
         self.temperature_default = float(exec_policy.get("temperature_default", 0.1))
         self.max_tokens_default = int(exec_policy.get("max_tokens_default", 1024))
         self.max_tokens_reasoning = int(exec_policy.get("max_tokens_reasoning", 2048))
-        self._async_client: Optional[httpx.AsyncClient] = None
-        self._async_client_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._async_clients_lock = threading.Lock()
+        self._async_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
 
         # API Keys & URLs (OpenRouter + Gemini only)
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY") or ""
@@ -406,29 +407,27 @@ class ForensicCouncil:
         self.health_monitor.stop()
 
     def _get_async_client(self) -> httpx.AsyncClient:
-        """Return a pooled httpx.AsyncClient bound to the current running event loop."""
+        """Return a thread-safe, per-event-loop pooled httpx.AsyncClient."""
         loop = asyncio.get_running_loop()
-        if (
-            self._async_client is not None
-            and not self._async_client.is_closed
-            and self._async_client_loop is loop
-        ):
-            return self._async_client
-        self._async_client = httpx.AsyncClient(
-            limits=httpx.Limits(
-                max_connections=32,
-                max_keepalive_connections=16,
-                keepalive_expiry=30.0,
-            ),
-        )
-        self._async_client_loop = loop
-        return self._async_client
+        with self._async_clients_lock:
+            client = self._async_clients.get(loop)
+            if client is not None and not client.is_closed:
+                return client
+            client = httpx.AsyncClient(
+                limits=httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=16,
+                    keepalive_expiry=30.0,
+                ),
+            )
+            self._async_clients[loop] = client
+            return client
 
     async def aclose(self) -> None:
-        """Close the shared async HTTP client cleanly."""
-        client = self._async_client
-        self._async_client = None
-        self._async_client_loop = None
+        """Close only the async HTTP client bound to the current running event loop."""
+        loop = asyncio.get_running_loop()
+        with self._async_clients_lock:
+            client = self._async_clients.pop(loop, None)
         if client is not None and not client.is_closed:
             await client.aclose()
 
@@ -464,12 +463,13 @@ class ForensicCouncil:
             "x-goog-api-key": self.gemini_api_key,
             "Content-Type": "application/json"
         }
+        max_output_tokens = self.max_tokens_default if "lite" in api_model else self.max_tokens_reasoning
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "generationConfig": {
                 "temperature": self.temperature_default,
-                "maxOutputTokens": self.max_tokens_default,
+                "maxOutputTokens": max_output_tokens,
                 "responseMimeType": "application/json",
             }
         }
@@ -940,8 +940,13 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
 
         early_exit_enabled = self.config.get("council_metadata", {}).get("early_exit_enabled", True)
         early_exit_threshold = 3 if len(roles_to_run) == 3 else (4 if len(roles_to_run) >= 5 else len(roles_to_run))
+        scam_risk_thresh = float(self.consensus_rules.get("scam_risk_threshold", 0.60))
+        total_panel_weight = sum(
+            float(self.specialists[r].get("weight", 1.0)) for r in roles_to_run if r in self.specialists
+        ) or 1.0
         completed_results: List[Dict[str, Any]] = []
         early_exit_triggered = False
+        cancelled_inflight_calls = 0
 
         overall_deadline = start_overall + max(0.5, float(self.overall_timeout_seconds))
         pending_tasks = set(task_to_role.keys())
@@ -993,10 +998,10 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                     }
                 completed_results.append(res)
 
-            # Early-Exit Fast Path (only live SUCCESS agents, never DEGRADED_FALLBACK)
-            if early_exit_enabled:
-                # 2-0 Investigator Early-Exit: when both investigators unanimously agree on strong
-                # SCAM-RISK (>= 0.75), Defender veto is suppressed by consensus rules, so cancel Defender immediately.
+            # Early-Exit Fast Path (only when tasks are still pending and all completed are live SUCCESS)
+            if early_exit_enabled and pending_tasks:
+                # 2-0 Investigator Early-Exit: only trigger when both investigators are live SCAM-RISK >= 0.85
+                # AND even a worst-case 0.0 Defender score keeps the full 3-agent Borda average >= scam_risk_threshold.
                 investigator_results = [
                     r for r in completed_results
                     if r.get("role_key") in {"cyber_financial_analyst", "psycholinguistic_slang_profiler"}
@@ -1007,16 +1012,21 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                     and all(
                         r.get("status") == "SUCCESS"
                         and r.get("vote") == "SCAM-RISK"
-                        and float(r.get("scam_prob", 0.0)) >= 0.75
+                        and float(r.get("scam_prob", 0.0)) >= 0.85
                         for r in investigator_results
                     )
                 ):
-                    early_exit_triggered = True
-                    logger.info(
-                        "Early-Exit 2-0 Investigator consensus reached (both SCAM-RISK >= 0.75). "
-                        "Cancelling pending Public Defender to cut tail latency."
+                    worst_case_weighted = (
+                        sum(float(r.get("weight", 1.0)) * float(r.get("scam_prob", 0.0)) for r in investigator_results)
+                        / total_panel_weight
                     )
-                    break
+                    if worst_case_weighted >= scam_risk_thresh:
+                        early_exit_triggered = True
+                        logger.info(
+                            f"Early-Exit 2-0 Investigator consensus reached (worst_case_weighted={worst_case_weighted:.3f} >= {scam_risk_thresh:.2f}). "
+                            "Cancelling pending Public Defender to cut tail latency."
+                        )
+                        break
 
                 if len(completed_results) >= early_exit_threshold:
                     all_live = all(r.get("status") == "SUCCESS" for r in completed_results)
@@ -1035,6 +1045,8 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
             for t in pending_tasks:
                 if not t.done():
                     t.cancel()
+                    if early_exit_triggered and self._has_any_remote_key():
+                        cancelled_inflight_calls += 1
                 if not early_exit_triggered:
                     role_key, spec = task_to_role[t]
                     fallback_res = self._local_heuristic_agent_eval(role_key, sanitized_msg)
@@ -1057,7 +1069,13 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                         "cited_chunk_ids": [],
                     })
 
-        result = self._compute_consensus(completed_results, start_overall, early_exit_triggered, message=message)
+        result = self._compute_consensus(
+            completed_results,
+            start_overall,
+            early_exit_triggered,
+            message=message,
+            extra_api_calls=cancelled_inflight_calls,
+        )
         result["cited_chunk_ids"] = sorted({
             chunk_id for vote in completed_results
             for chunk_id in filter_cited_chunk_ids(vote.get("cited_chunk_ids"), rag_evidence)
@@ -1070,6 +1088,7 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
         start_overall: float = 0.0,
         early_exit_triggered: bool = False,
         message: str = "",
+        extra_api_calls: int = 0,
     ) -> Dict[str, Any]:
         """Compute Weighted Borda Consensus and Multi-Perspective synthesis across specialist findings."""
         total_weight = sum(r.get("weight", 1.0) for r in completed_results)
@@ -1155,7 +1174,7 @@ Bắt buộc trả về định dạng JSON thuần túy theo schema sau:
                 + "\n".join(analyses)
             )
 
-        total_api_calls = sum(r.get("api_calls_count", 0) for r in completed_results)
+        total_api_calls = sum(r.get("api_calls_count", 0) for r in completed_results) + max(0, int(extra_api_calls))
 
         computed_scam_type = "Thông báo dịch vụ & Không phát hiện lừa đảo"
         if is_degraded_majority:
