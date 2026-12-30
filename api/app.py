@@ -230,6 +230,12 @@ def startup_event():
         else:
             logger.warning("Safe Browsing unavailable: SAFE_BROWSING_API_KEY is missing or a placeholder.")
 
+        chongluadao_key = getattr(getattr(router_instance.url_signals, "chongluadao", None), "api_key", "")
+        if isinstance(chongluadao_key, str) and chongluadao_key.strip() and not chongluadao_key.lower().startswith("your_"):
+            logger.info("ChongLuaDao URL check configured; API key will be verified on the first URL lookup.")
+        else:
+            logger.warning("ChongLuaDao URL check unavailable: CHONGLUADAO_API_KEY is missing or a placeholder.")
+
         path = feed_path()
         if path.is_file():
             logger.info("PhishTank feed file found: %s (%d bytes); Tier 1 will use this snapshot.", path, path.stat().st_size)

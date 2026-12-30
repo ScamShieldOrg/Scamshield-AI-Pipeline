@@ -216,7 +216,11 @@ class TwoTierRouter:
             matched = url_evidence["known_threat_match"]
             matched_sources = [s["source"] for s in url_evidence["signals"] if s["status"] == "MATCH"]
             threat_types = [kind for s in url_evidence["signals"] for kind in s.get("threat_types", [])]
-            phishing_match = "phishtank" in matched_sources or "SOCIAL_ENGINEERING" in threat_types
+            phishing_match = (
+                "phishtank" in matched_sources
+                or "chongluadao" in matched_sources
+                or "SOCIAL_ENGINEERING" in threat_types
+            )
             explanation = (
                 f"URL khớp danh sách mối đe dọa đã biết của {', '.join(matched_sources)}."
                 if matched else "Chưa có đủ bằng chứng để kết luận URL an toàn hay nguy hiểm."
@@ -232,7 +236,7 @@ class TwoTierRouter:
                 "routing_path": "TIER_1_URL_REPUTATION",
                 "routing_reason": "Known threat match" if matched else "No positive known-threat match",
                 "tier_used": "Tier 1 (URL reputation)",
-                "model_name": "PhishTank + Google Safe Browsing",
+                "model_name": "PhishTank + Google Safe Browsing + ChongLuaDao",
                 "tier1_telemetry": {"label": "SCAM-RISK" if matched else "UNKNOWN", "engine": "url_reputation",
                                     "url_evidence": url_evidence, "confidence_kind": "binary_threat_match",
                                     "latency_ms": round((time.perf_counter() - start_overall) * 1000, 2),

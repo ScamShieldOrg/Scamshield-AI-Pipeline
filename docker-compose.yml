@@ -51,6 +51,8 @@ services:
       QWEN_API_KEY: ${QWEN_API_KEY:-}
       VIBI_BASE_URL: ${VIBI_BASE_URL:-https://api.shopaikey.com/v1}
       SAFE_BROWSING_API_KEY: ${SAFE_BROWSING_API_KEY:-}
+      CHONGLUADAO_API_KEY: ${CHONGLUADAO_API_KEY:-}
+      CHONGLUADAO_API_URL: ${CHONGLUADAO_API_URL:-https://feeds.chongluadao.vn/external/checkurl}
       PHISHTANK_FEED_PATH: /app/data/phishtank_online_valid.csv.gz
     depends_on:
       postgres:
