@@ -6,6 +6,7 @@ from api.app import app
 from pipeline.deterministic_features import (
     extract_deterministic_features,
     should_escalate_tier1_guardrail,
+    should_escalate_tier1_ham_url_guardrail,
 )
 from pipeline.forensic_council import ForensicCouncil
 
@@ -134,3 +135,21 @@ def test_api_does_not_cache_unknown_or_degraded_fallback():
     assert verdict["analysis_status"] == "TIER2_FAILED"
     assert verdict["warning_level"] == "UNVERIFIED"
     mock_store.assert_not_called()
+
+
+def test_tier1_ham_url_guardrail_escalates_non_whitelisted_urls():
+    assert should_escalate_tier1_ham_url_guardrail("Tối nay đi ăn lẩu nha mày") is None
+    assert should_escalate_tier1_ham_url_guardrail("Xem chi tiet tai https://vietcombank.com.vn/info") is None
+    assert (
+        should_escalate_tier1_ham_url_guardrail(
+            "Vietcom thong bao diem thuong sap het han, chi tiet: vietcomi.com"
+        )
+        == "GUARDRAIL_NON_WHITELISTED_URL"
+    )
+    assert (
+        should_escalate_tier1_ham_url_guardrail(
+            "Tai game bai nhan 88k tai bitly.com.vn"
+        )
+        == "GUARDRAIL_NON_WHITELISTED_URL"
+    )
+

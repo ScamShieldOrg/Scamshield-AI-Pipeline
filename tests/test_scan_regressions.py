@@ -21,12 +21,13 @@ def scan_stack(monkeypatch):
             "text": "Verified reference evidence",
         }], {"status": "USED", "sources": [], "cited_chunk_ids": []})
         router = TwoTierRouter(rag_retriever=retriever)
+        assert registry.call_count == 0
+        router.tier2_registry = registry.return_value
     classifier.return_value.predict.return_value = {
         "label": "HAM", "class_id": 0, "confidence": 0.636,
         "calibrated_scam_prob": 0.364, "latency_ms": 1,
     }
-    for key in ("openrouter_api_key", "openai_api_key", "anthropic_api_key", "groq_api_key"):
-        setattr(router.council, key, "")
+    router.council.openrouter_api_key = ""
     router.council.gemini_api_key = "test-key"
     provider = AsyncMock(return_value={
         "vote": "SCAM-RISK", "scam_prob": 0.9, "confidence": 0.9,
@@ -58,7 +59,7 @@ def test_sms_scan_routes(scan_stack, with_url, route):
     if route == "fastpath":
         router.tier1_classifier.predict.return_value.update(confidence=0.98)
     elif route in {"registry", "offline"}:
-        router.council.evaluate_sync = MagicMock(side_effect=RuntimeError("Council unavailable"))
+        router.council.evaluate_council = AsyncMock(side_effect=RuntimeError("Council unavailable"))
         if route == "offline":
             router.tier2_registry.generate_content.return_value = {"success": False, "error": "offline"}
 
@@ -67,19 +68,24 @@ def test_sms_scan_routes(scan_stack, with_url, route):
     body = response.json()
     assert body["status"] == "success"
     data = body["data"]
-    assert data["tier_executed"] == (1 if route == "fastpath" else 2)
-    assert data["verdict"]["risk_level"] == {
-        "fastpath": "LOW_RISK", "council": "SCAM_RISK", "registry": "SCAM_RISK", "offline": "UNKNOWN",
-    }[route]
+    url_guardrail_escalated = route == "fastpath" and with_url
+    assert data["tier_executed"] == (1 if (route == "fastpath" and not with_url) else 2)
+    assert data["verdict"]["risk_level"] == (
+        "SCAM_RISK"
+        if url_guardrail_escalated
+        else {
+            "fastpath": "LOW_RISK", "council": "SCAM_RISK", "registry": "SCAM_RISK", "offline": "UNKNOWN",
+        }[route]
+    )
     assert router.url_signals.phishtank.lookup.call_count == int(with_url)
-    if route == "fastpath":
+    if route == "fastpath" and not with_url:
         router.rag_retriever.retrieve.assert_not_called()
         provider.assert_not_called()
         return
     normalized = router.rag_retriever.retrieve.call_args.args[0]
     assert "0912345678" not in normalized
     assert "[PHONE_REDACTED]" in normalized
-    if route == "council":
+    if route == "council" or url_guardrail_escalated:
         assert provider.await_count == len(router.council.specialists)
         prompts = [call.args[1] for call in provider.call_args_list]
         router.tier2_registry.generate_content.assert_not_called()

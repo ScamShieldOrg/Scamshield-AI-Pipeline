@@ -192,6 +192,22 @@ def extract_deterministic_features(content: str, sender: Optional[str] = None) -
     }
 
 
+def should_escalate_tier1_ham_url_guardrail(content: str) -> Optional[str]:
+    """
+    Deterministic guardrail before Tier-1 HAM fast-path exit.
+    Escalates any message containing a non-whitelisted URL to Tier 2 so phishing
+    links are never silently fast-pathed as LOW-RISK.
+    """
+    if not content:
+        return None
+    feat = extract_deterministic_features(content)
+    urls = feat["url_analysis"]["detected_urls"]
+    is_wl = feat["url_analysis"]["is_in_official_whitelist"]
+    if urls and not is_wl:
+        return "GUARDRAIL_NON_WHITELISTED_URL"
+    return None
+
+
 def should_escalate_tier1_guardrail(content: str, url_threat_match: bool = False) -> Optional[str]:
     """
     Generalized deterministic guardrail before Tier-1 Fast-Path exit.

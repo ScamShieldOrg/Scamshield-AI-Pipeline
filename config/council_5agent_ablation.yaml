@@ -1,0 +1,43 @@
+# ==============================================================================
+# ScamShield-VN: Reference 5-Agent Ablation Specialists (Benchmark Only)
+# ==============================================================================
+# Archived from production council_registry.yaml so production never auto-loads
+# legacy EXP-04 ablation roles. Kept solely for historical benchmark reference.
+# ==============================================================================
+
+reference_5agent_ablation_specialists:
+  cyber_threat_url_inspector:
+    role_id: "ROLE_CYBER_URL"
+    display_name: "Cyber Threat & Malicious URL Inspector"
+    description: "Legacy Arm 1 role: URL homoglyphs, typosquatting, APK downloads."
+    primary_model: "gpt-6.1-sol"
+    fallback_models:
+      - "gemini-3.5-flash-lite"
+    weight: 1.2
+
+  banking_protocol_verifier:
+    role_id: "ROLE_BANK_VERIFY"
+    display_name: "Banking & Financial Protocol Verifier"
+    description: "Legacy Arm 1 role: Validates authentic banking procedures and SBV Circular 23."
+    primary_model: "gpt-6.1-sol"
+    fallback_models:
+      - "gemini-3.5-flash-lite"
+    weight: 1.2
+
+  social_engineering_profiler:
+    role_id: "ROLE_SOC_ENG"
+    display_name: "Social Engineering & Psychological Urgency Profiler"
+    description: "Legacy Arm 1 role: Psychological manipulation and artificial urgency."
+    primary_model: "gpt-6.1-sol"
+    fallback_models:
+      - "gemini-3.5-flash-lite"
+    weight: 1.1
+
+  vietnamese_teencode_analyst:
+    role_id: "ROLE_VN_TEENCODE"
+    display_name: "Vietnamese Linguistic & Teencode Analyst"
+    description: "Legacy Arm 1 role: Teencode, deliberate spelling mutations."
+    primary_model: "gpt-6.1-sol"
+    fallback_models:
+      - "gemini-3.5-flash-lite"
+    weight: 1.1

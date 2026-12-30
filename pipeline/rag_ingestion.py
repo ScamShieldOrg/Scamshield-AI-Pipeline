@@ -11,10 +11,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import psycopg
 import requests
 import yaml
 
+from .db_pool import get_connection
 from .rag import BgeM3Embedder, ROOT, normalize_tier2_input
 
 LOG = logging.getLogger(__name__)
@@ -84,7 +84,7 @@ class RagIngestor:
         chunks = _chunks(text)
         if not chunks:
             return
-        with psycopg.connect(self.database_url, connect_timeout=5) as conn:
+        with get_connection(self.database_url, connect_timeout=5.0) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT 1 FROM rag_documents WHERE document_key = %s AND is_active = true", (document_key,))
                 if cur.fetchone():
@@ -92,7 +92,10 @@ class RagIngestor:
                         cur.execute("UPDATE rag_documents SET expires_at = %s, updated_at = %s WHERE document_key = %s",
                                     (_now() + timedelta(days=7), _now(), document_key))
                     return
-        vectors = self.embedder.encode(chunks)
+        try:
+            vectors = self.embedder.encode(chunks, priority="ingestion")
+        except TypeError:
+            vectors = self.embedder.encode(chunks)
         now = _now()
         resolved_source_name = (
             (source_name.strip() if isinstance(source_name, str) and source_name.strip() else None)
@@ -104,17 +107,15 @@ class RagIngestor:
             if isinstance(category_code, str) and category_code.strip()
             else None
         )
-        with psycopg.connect(self.database_url, connect_timeout=5) as conn:
+        with get_connection(self.database_url, connect_timeout=5.0) as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE rag_documents SET is_active = false, updated_at = %s WHERE document_key LIKE %s AND is_active = true",
-                            (now, logical_key + ":%"))
                 cur.execute(
                     """INSERT INTO rag_documents
                        (document_key, title, source_type, source_name, source_url, source_version,
                         language_code, category_code, case_label, review_status, is_active, content_hash,
                         effective_at, expires_at, ingested_at, reviewed_at, created_at, updated_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,'vi',%s,%s,'VERIFIED',true,%s,%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT (document_key) DO UPDATE SET is_active = true,
+                       VALUES (%s,%s,%s,%s,%s,%s,'vi',%s,%s,'VERIFIED',false,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT (document_key) DO UPDATE SET is_active = false,
                            expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at
                        RETURNING id""",
                     (document_key, title, source_type, resolved_source_name,
@@ -134,6 +135,14 @@ class RagIngestor:
                         (document_id, index, chunk, hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
                          literal, self.embedder.model_name, self.embedder.revision, len(chunk.split()), now),
                     )
+                cur.execute(
+                    "UPDATE rag_documents SET is_active = true, updated_at = %s WHERE id = %s",
+                    (now, document_id),
+                )
+                cur.execute(
+                    "UPDATE rag_documents SET is_active = false, updated_at = %s WHERE document_key LIKE %s AND id <> %s AND is_active = true",
+                    (now, logical_key + ":%", document_id),
+                )
 
     def refresh(self) -> dict[str, int]:
         if not self._refresh_lock.acquire(blocking=False):

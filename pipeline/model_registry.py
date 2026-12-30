@@ -50,11 +50,11 @@ class ModelRegistry:
         Initialize the Dynamic Model Registry.
 
         Args:
-            api_key: Google Gemini API key. Defaults to GEMINI_API_KEY or GOOGLE_API_KEY env vars.
+            api_key: Google Gemini API key. Defaults to GEMINI_API_KEY env var.
             config_path: Path to gemini_models.yaml configuration file.
             auto_discover: Whether to discover models immediately on initialization.
         """
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+        self.api_key = api_key or os.getenv("GEMINI_API_KEY") or ""
         self.config_path = config_path or os.path.join(
             os.path.dirname(os.path.dirname(__file__)), "config", "gemini_models.yaml"
         )
@@ -201,9 +201,8 @@ class ModelRegistry:
         try:
             resp = requests.get(
                 endpoint,
-                params={"key": self.api_key},
                 timeout=timeout,
-                headers={"Accept": "application/json"}
+                headers={"Accept": "application/json", "x-goog-api-key": self.api_key},
             )
 
             if resp.status_code != 200:
@@ -408,10 +407,9 @@ class ModelRegistry:
         try:
             resp = requests.post(
                 endpoint,
-                params={"key": self.api_key},
                 json=payload,
                 timeout=15,
-                headers={"Content-Type": "application/json"}
+                headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             )
             elapsed_ms = (time.perf_counter() - start_time) * 1000
 
