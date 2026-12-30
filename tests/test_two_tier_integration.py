@@ -108,8 +108,52 @@ def test_tier1_review_escalation_to_3agent_council():
             assert res["routing_path"] == "TIER_2_FORENSIC_COUNCIL"
             assert res["escalated"] is True
             assert res["final_label"] == "SCAM-RISK"
+            assert res["final_confidence"] == 0.82
+            assert res["scam_probability"] == 0.82
             assert res["tier2_telemetry"]["architecture"] == "3-Agent Multi-LLM Heterogeneous Council"
             assert res["tier2_telemetry"]["status"] == "EXECUTED"
+
+
+def test_tier2_council_low_risk_computes_verdict_confidence_and_scam_probability():
+    """Verify Tier 2 Council LOW-RISK reports confidence = 1 - scam_prob and preserves scam_probability."""
+    router = TwoTierRouter(use_council=True)
+    with patch.object(router.tier1_classifier, "predict") as mock_t1:
+        mock_t1.return_value = {
+            "label": "REVIEW",
+            "class_id": 0,
+            "confidence": 0.55,
+            "calibrated_scam_prob": 0.45,
+            "latency_ms": 20.0,
+            "matched_cues": [],
+            "temperature": 1.4015,
+            "threshold_low": 0.35,
+            "threshold_high": 0.85,
+            "engine": "onnx",
+        }
+        mock_council_res = {
+            "message": "Vietcombank: Tai khoan vua thanh toan 150,000 VND tai Coopmart.",
+            "final_label": "LOW-RISK",
+            "consensus_scam_prob": 0.11,
+            "risk_level": "LOW",
+            "total_latency_ms": 800.0,
+            "early_exit_triggered": False,
+            "defender_intervened": False,
+            "total_api_calls": 3,
+            "specialist_votes": {
+                "cyber_financial_analyst": {"role_id": "ROLE_CYBER_BANK", "vote": "LOW-RISK", "scam_prob": 0.10, "confidence": 0.90, "analysis": "Hop le", "display_name": "Cyber-Bank Analyst", "model_used": "gpt-6.1-sol"},
+                "psycholinguistic_slang_profiler": {"role_id": "ROLE_PSYCHO_TEENCODE", "vote": "LOW-RISK", "scam_prob": 0.12, "confidence": 0.88, "analysis": "Binh thuong", "display_name": "Psycholinguistic Profiler", "model_used": "gpt-6.1-sol"},
+                "public_defender_advocate": {"role_id": "ROLE_DEFENDER", "vote": "LOW-RISK", "scam_prob": 0.11, "confidence": 0.89, "analysis": "Giao dich that", "display_name": "Public Defender", "model_used": "gpt-6.1-sol"},
+            },
+            "unified_rationale": "An toan.",
+            "active_council_size": 3,
+            "estimated_council_cost_usd": 0.00045,
+        }
+        with patch.object(router.council, "evaluate_sync", return_value=mock_council_res):
+            res = router.classify("Vietcombank: Tai khoan vua thanh toan 150,000 VND tai Coopmart.")
+            assert res["routing_path"] == "TIER_2_FORENSIC_COUNCIL"
+            assert res["final_label"] == "LOW-RISK"
+            assert res["scam_probability"] == 0.11
+            assert res["final_confidence"] == 0.89
 
 
 def test_api_scan_endpoint_schema_contract(client):

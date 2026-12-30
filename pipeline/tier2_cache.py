@@ -120,7 +120,7 @@ def compute_exact_hash(
 
 DEFAULT_MODEL_VERSION = "ForensicCouncil-v2.0"
 DEFAULT_PROMPT_VERSION = "v2"
-DEFAULT_POLICY_VERSION = "v2"
+DEFAULT_POLICY_VERSION = "v3"
 
 
 def _resolve_verdict_and_label(raw_result: Dict[str, Any]) -> tuple[str, str]:
@@ -433,6 +433,7 @@ class Tier2CacheManager:
             "explanation": raw_result.get("explanation"),
             "scan_id": raw_result.get("scan_id"),
             "model_name": raw_result.get("model_name"),
+            "scam_probability": raw_result.get("scam_probability"),
             "council_deliberation": raw_result.get("council_deliberation"),
             "tier1_telemetry": raw_result.get("tier1_telemetry"),
             "tier2_telemetry": raw_result.get("tier2_telemetry"),
@@ -556,11 +557,17 @@ class Tier2CacheManager:
             else "UNKNOWN" if verdict == "UNKNOWN"
             else "LOW-RISK"
         )
+        cached_scam_prob = snapshot.get("scam_probability")
+        if cached_scam_prob is None:
+            t2_tel = snapshot.get("tier2_telemetry") or {}
+            if isinstance(t2_tel, dict) and t2_tel.get("consensus_score") is not None:
+                cached_scam_prob = t2_tel.get("consensus_score")
         return {
             "is_scam": (verdict == "SCAM_RISK"),
             "is_unknown": (verdict == "UNKNOWN"),
             "final_label": final_label,
             "final_confidence": float(item["confidence"]),
+            "scam_probability": float(cached_scam_prob) if cached_scam_prob is not None else None,
             "risk_level": item["risk_level"],
             "scam_type": snapshot.get("scam_type") or "Tái sử dụng phân tích chuyên sâu",
             "explanation": snapshot.get("explanation") or "Kết quả tái sử dụng từ lần phân tích Tier-2 trước.",
