@@ -14,7 +14,14 @@ import requests
 import api.app as app_module
 from pipeline.two_tier_router import TwoTierRouter
 from pipeline.safe_browsing_proto import SearchUrlsResponse
-from pipeline.url_signals import PhishTankFeed, SafeBrowsingLookup, UrlSignals, extract_urls, normalize_url
+from pipeline.url_signals import (
+    ChongLuaDaoLookup,
+    PhishTankFeed,
+    SafeBrowsingLookup,
+    UrlSignals,
+    extract_urls,
+    normalize_url,
+)
 from scripts.update_phishtank import main as download_phishtank_feed
 
 
@@ -79,6 +86,7 @@ def test_api_logs_configured_sources_without_exposing_key(tmp_path, monkeypatch,
     path.write_bytes(b"existing snapshot")
     router = MagicMock()
     router.url_signals.safe_browsing.api_key = "secret-test-key"
+    router.url_signals.chongluadao.api_key = "secret-cld-key"
     monkeypatch.setenv("PHISHTANK_AUTO_DOWNLOAD", "true")
     with caplog.at_level(logging.INFO, logger="ScamShield.API"), \
          patch.object(app_module, "feed_path", return_value=path), \
@@ -88,8 +96,10 @@ def test_api_logs_configured_sources_without_exposing_key(tmp_path, monkeypatch,
         app_module.startup_event()
         thread.assert_not_called()
     assert "Safe Browsing configured" in caplog.text
+    assert "ChongLuaDao URL check configured" in caplog.text
     assert "PhishTank feed file found" in caplog.text
     assert "secret-test-key" not in caplog.text
+    assert "secret-cld-key" not in caplog.text
 
 
 def test_api_logs_background_download_failure(caplog):
@@ -251,3 +261,86 @@ def test_sms_ham_with_threat_match_cannot_exit_safe():
 
 def test_extract_urls_trims_sentence_punctuation():
     assert extract_urls("Xem https://bad.example/login. Hoac https://good.example/!") == ["https://bad.example/login", "https://good.example/"]
+
+
+def test_chongluadao_match_safe_no_result_and_cache(caplog):
+    service = ChongLuaDaoLookup(api_key="secret-cld-token")
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {
+        "status": 200,
+        "message": "URL checked",
+        "result": "malicious",
+        "details": "URL in denylist",
+    }
+    with patch("pipeline.url_signals.requests.post", return_value=response) as post:
+        match = service.lookup("https://vingroupfund.com/")
+        assert match["status"] == "MATCH"
+        assert match["lookup_status"] == "SUCCESS"
+        assert match["known_threat_match"] is True
+        assert match["provider_result"] == "malicious"
+        assert match["details"] == "URL in denylist"
+        assert service.lookup("https://vingroupfund.com/")["cached"] is True
+        assert post.call_count == 1
+        assert post.call_args.kwargs["headers"]["X-API-Key"] == "secret-cld-token"
+
+    response.json.return_value = {
+        "status": 200,
+        "message": "URL checked",
+        "result": "safe",
+        "details": "URL in allowlist",
+    }
+    with patch("pipeline.url_signals.requests.post", return_value=response):
+        safe_res = service.lookup("https://vietcombank.com.vn/")
+        assert safe_res["status"] == "NO_MATCH"
+        assert safe_res["known_threat_match"] is False
+        assert safe_res["provider_result"] == "safe"
+
+    response.json.return_value = {
+        "status": 200,
+        "message": "URL checked",
+        "result": "no result",
+        "details": None,
+    }
+    with patch("pipeline.url_signals.requests.post", return_value=response):
+        miss_res = service.lookup("https://unknown-site.example/")
+        assert miss_res["status"] == "NO_MATCH"
+        assert miss_res["known_threat_match"] is False
+
+    assert "secret-cld-token" not in caplog.text
+
+
+def test_chongluadao_without_key_or_timeout_fails_open(caplog):
+    no_key = ChongLuaDaoLookup(api_key="").lookup("https://example.com/")
+    assert no_key["status"] == "UNAVAILABLE"
+    assert no_key["lookup_status"] == "NOT_RUN"
+
+    service = ChongLuaDaoLookup(api_key="secret-cld-token")
+    with patch("pipeline.url_signals.requests.post", side_effect=requests.Timeout):
+        timed_out = service.lookup("https://slow.example/path?token=private")
+    assert timed_out["status"] == "ERROR"
+    assert timed_out["reason"] == "timeout"
+    assert "secret-cld-token" not in caplog.text
+    assert "token=private" not in caplog.text
+
+
+def test_standalone_url_chongluadao_match_returns_scam_risk():
+    router = TwoTierRouter(use_council=False)
+    router.url_signals = UrlSignals(
+        phishtank=MagicMock(lookup=MagicMock(return_value={"source": "phishtank", "status": "NO_MATCH"})),
+        safe_browsing=MagicMock(lookup=MagicMock(return_value={"source": "safe_browsing", "status": "NO_MATCH"})),
+        chongluadao=MagicMock(lookup=MagicMock(return_value={
+            "source": "chongluadao",
+            "status": "MATCH",
+            "known_threat_match": True,
+            "provider_result": "malicious",
+            "details": "URL in denylist",
+            "threat_types": ["MALICIOUS_URL"],
+        })),
+    )
+    with patch.object(router.tier1_classifier, "predict") as predict:
+        result = router.classify("https://vingroupfund.com/", check_type="URL")
+    predict.assert_not_called()
+    assert result["final_label"] == "SCAM-RISK"
+    assert result["scam_type"] == "Phishing URL"
+    assert "chongluadao" in result["explanation"]

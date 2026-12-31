@@ -51,6 +51,8 @@ services:
       OPENROUTER_BASE_URL: ${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       SAFE_BROWSING_API_KEY: ${SAFE_BROWSING_API_KEY:-}
+      CHONGLUADAO_API_KEY: ${CHONGLUADAO_API_KEY:-}
+      CHONGLUADAO_API_URL: ${CHONGLUADAO_API_URL:-https://feeds.chongluadao.vn/external/checkurl}
       PHISHTANK_FEED_PATH: /app/data/phishtank_online_valid.csv.gz
       PHISHTANK_AUTO_DOWNLOAD: ${PHISHTANK_AUTO_DOWNLOAD:-true}
     depends_on:
